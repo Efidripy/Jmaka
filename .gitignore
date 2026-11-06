@@ -94,3 +94,6 @@ src/Jmaka.Api/video-out/*
 
 # Misc
 *.tmp
+
+# graphify knowledge graph (local)
+graphify-out/
