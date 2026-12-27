@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    # Match the deployment target. Playwright 1.60 cannot install Chromium on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
