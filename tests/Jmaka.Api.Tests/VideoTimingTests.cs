@@ -62,6 +62,19 @@ public sealed class VideoTimingTests : IAsyncLifetime
         }
         await AssertSignalAsync(normalized, 5, 1.5, 4.5, track: 1);
         await AssertSignalAsync(normalized, 5, 0, 5);
+        Assert.Empty(_root.GetFiles("*.part"));
+    }
+
+    [MediaFact]
+    public async Task SingleDelayedTrack_NormalizesWithoutStallingTheVideoEncoder()
+    {
+        var raw = FilePath("late-audio.mp4");
+        await RunAsync("-f", "lavfi", "-i", "color=size=96x54:rate=24:d=5",
+            "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000:duration=3",
+            "-c:v", "libx264", "-threads", "1", "-c:a", "aac", raw);
+        var normalized = await NormalizeAsync(raw, 5);
+        await AssertSignalAsync(normalized, 5, 1.5, 4.5);
+        Assert.Empty(_root.GetFiles("*.part"));
     }
 
     [MediaFact]

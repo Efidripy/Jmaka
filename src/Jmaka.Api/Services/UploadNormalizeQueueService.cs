@@ -198,21 +198,22 @@ internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNo
             await PersistJobsAsync(ct);
             // Some raw WebM/MKV streams have no declared duration. In that case the encoded picture sets the boundary.
             var source = await MediaTools.ReadVideoTimingAsync(job.UploadTempPath, ct, allowMissingDuration: true);
-            var args = new[]
+            var args = new List<string>
             {
                 "-y", "-nostdin", "-progress", "pipe:2", "-nostats", "-copyts", "-i", job.UploadTempPath,
-                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "superfast",
-                "-crf", "24", "-pix_fmt", "yuv420p", "-vf", "setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-af", MediaTools.AlignAudio(source.Start, source.Duration), "-shortest",
-                "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4", partPath
+                "-map", "0:v:0", "-c:v", "libx264", "-preset", "superfast",
+                "-crf", "24", "-pix_fmt", "yuv420p", "-vf", "setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2"
             };
+            // FFmpeg 8 can stall when encoding video while padding a delayed track from the same input.
+            if (source.Duration > 0 && source.AudioTracks.Count == 1 && source.IsAligned(source.AudioTracks[0]))
+                args.AddRange(["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]);
+            args.AddRange(["-movflags", "+faststart", "-f", "mp4", partPath]);
             var result = await RunAsync("ffmpeg", args, job, ct);
             if (!result.Success || !File.Exists(partPath)) throw new InvalidOperationException(result.Error ?? "ffmpeg normalize failed");
             var timing = await MediaTools.ReadVideoTimingAsync(partPath, ct);
             if (timing.AudioTracks.Count != source.AudioTracks.Count || !timing.AudioTracks.All(timing.IsAligned))
             {
-                // -shortest can keep buffered AAC packets after the last picture. Reuse the encoded video
-                // and align the original tracks once, without an additional generation of AAC compression.
+                // Reuse the encoded picture and align each original track to its actual duration.
                 var correction = new[]
                 {
                     "-y", "-nostdin", "-progress", "pipe:2", "-nostats", "-copyts", "-i", partPath, "-i", job.UploadTempPath,
@@ -275,16 +276,25 @@ internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNo
         using var process = new Process { StartInfo = new ProcessStartInfo(fileName) { RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true } };
         foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
         process.Start();
-        using var registration = ct.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var idle = MediaTools.IdleTimeout();
+        timeout.CancelAfter(idle);
+        using var registration = timeout.Token.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
+        long lastMicros = -1;
         var error = new StringBuilder();
         while (await process.StandardError.ReadLineAsync() is { } line)
         {
             if (error.Length < MaxErrorChars) error.AppendLine(line[..Math.Min(line.Length, MaxErrorChars - error.Length)]);
-            if (line.StartsWith("out_time_ms=", StringComparison.Ordinal) && job.DurationSeconds > 0 && long.TryParse(line[12..], CultureInfo.InvariantCulture, out var micros))
+            if (!line.StartsWith("out_time_ms=", StringComparison.Ordinal) ||
+                !long.TryParse(line[12..], CultureInfo.InvariantCulture, out var micros) || micros <= lastMicros) continue;
+            lastMicros = micros;
+            timeout.CancelAfter(idle);
+            if (job.DurationSeconds > 0)
                 job.ProgressPercent = Math.Clamp((int)Math.Round(micros / 1_000_000d / job.DurationSeconds * 100d), 0, 99);
         }
         await process.WaitForExitAsync();
         ct.ThrowIfCancellationRequested();
+        if (timeout.IsCancellationRequested) throw new TimeoutException("Video normalization stopped making progress.");
         return (process.ExitCode == 0, error.Length == 0 ? null : error.ToString());
     }
 

@@ -42,10 +42,9 @@ internal static class MediaTools
 
     internal static string AlignAudio(double videoStart, double duration)
     {
-        var align = FormattableString.Invariant($"asetpts=PTS-({videoStart:0.#########})/TB,aresample=48000:async=1:first_pts=0,apad");
-        return duration > 0
-            ? $"{align},atrim=end_sample={(long)Math.Round(duration * 48000)},asetpts=N/SR/TB"
-            : align;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(duration);
+        var samples = (long)Math.Round(duration * 48000);
+        return FormattableString.Invariant($"asetpts=PTS-({videoStart:0.#########})/TB,aresample=48000:async=1:first_pts=0,apad,atrim=end_sample={samples},asetpts=N/SR/TB");
     }
 
     public static async Task<bool> HasAudioStreamAsync(string path, CancellationToken ct) =>
@@ -166,11 +165,7 @@ internal static class MediaTools
             return "";
         }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var maxSeconds = int.TryParse(Environment.GetEnvironmentVariable("JMAKA_FFMPEG_TIMEOUT_SEC"), out var max)
-            ? Math.Clamp(max, 60, 7200) : 1800;
-        var idleSeconds = int.TryParse(Environment.GetEnvironmentVariable("JMAKA_FFMPEG_IDLE_TIMEOUT_SEC"), out var idle)
-            ? idle : 120;
-        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(idleSeconds, 15, maxSeconds)));
+        timeout.CancelAfter(IdleTimeout());
         using var registration = timeout.Token.Register(() => { try { process.Kill(entireProcessTree: true); } catch { } });
         var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
         var output = await process.StandardOutput.ReadToEndAsync();
@@ -178,6 +173,15 @@ internal static class MediaTools
         await stderr;
         ct.ThrowIfCancellationRequested();
         return !timeout.IsCancellationRequested && process.ExitCode == 0 ? output.Trim() : "";
+    }
+
+    internal static TimeSpan IdleTimeout()
+    {
+        var maxSeconds = int.TryParse(Environment.GetEnvironmentVariable("JMAKA_FFMPEG_TIMEOUT_SEC"), out var max)
+            ? Math.Clamp(max, 60, 7200) : 1800;
+        var idleSeconds = int.TryParse(Environment.GetEnvironmentVariable("JMAKA_FFMPEG_IDLE_TIMEOUT_SEC"), out var idle)
+            ? idle : 120;
+        return TimeSpan.FromSeconds(Math.Clamp(idleSeconds, 15, maxSeconds));
     }
 
     public static bool SamePath(string? candidate, string path) =>
