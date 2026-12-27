@@ -47,6 +47,20 @@ public sealed class AtomicJsonFileStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateIfChangedAsync_OnlyReplacesDocumentAndBackupAfterMutation()
+    {
+        var store = CreateStore<List<int>>("items.json", static () => [1, 2]);
+        await store.InitializeAsync();
+        Assert.Equal([2], await store.UpdateIfChangedAsync(items => items.Remove(1)));
+        Assert.Equal([2], await store.ReadAsync());
+        var backup = await File.ReadAllTextAsync(store.BackupPath);
+        Assert.Equal([1, 2], JsonSerializer.Deserialize<List<int>>(backup));
+
+        Assert.Equal([2], await store.UpdateIfChangedAsync(items => items.Remove(1)));
+        Assert.Equal(backup, await File.ReadAllTextAsync(store.BackupPath));
+    }
+
+    [Fact]
     public async Task Dictionary_RoundTrips_AndPreviousValidDocumentIsBackedUp()
     {
         var store = CreateStore<Dictionary<string, int>>(
@@ -106,6 +120,23 @@ public sealed class AtomicJsonFileStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task InitializeAsync_MissingDocumentWithBackup_RequiresExplicitRecovery()
+    {
+        var store = CreateStore<List<int>>("history.json", static () => []);
+        await store.InitializeAsync();
+        await store.WriteAsync([7]);
+        await store.WriteAsync([8]);
+        File.Delete(store.FilePath);
+
+        var restarted = CreateStore<List<int>>("history.json", static () => []);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => restarted.InitializeAsync());
+        Assert.False(File.Exists(store.FilePath));
+        File.Copy(store.BackupPath, store.FilePath);
+        await restarted.InitializeAsync();
+        Assert.Equal([7], await restarted.ReadAsync());
+    }
+
+    [Fact]
     public async Task InitializeAsync_DoesNotReplaceExistingCorruptDocumentWithDefault()
     {
         Directory.CreateDirectory(_testDirectory);
@@ -126,6 +157,11 @@ public sealed class AtomicJsonFileStoreTests : IDisposable
         Assert.Equal(0, defaultFactoryCalls);
         Assert.False(File.Exists(filePath));
         Assert.NotNull(exception.QuarantinePath);
+        Assert.True(File.Exists(exception.QuarantinePath));
+
+        var restarted = CreateStore<List<int>>("existing-corrupt.json", static () => []);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => restarted.InitializeAsync());
+        Assert.False(File.Exists(filePath));
         Assert.True(File.Exists(exception.QuarantinePath));
     }
 

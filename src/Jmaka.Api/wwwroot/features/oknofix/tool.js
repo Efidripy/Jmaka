@@ -64,12 +64,6 @@ function split3ClampMove(which, st, w, h) {
   st.y = Math.min(Math.max(st.y, minY), maxY);
 }
 
-function split3LayoutDefaults() {
-  for (const which of ['a', 'b', 'c']) {
-    split3LayoutDefaultFor(which);
-  }
-}
-
 function split3LayoutDefaultFor(which) {
   const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
   if (!st.url || !st.natW || !st.natH) return;
@@ -112,9 +106,9 @@ function split3ReflowOnResize() {
     const sx = panelW / prev.w;
     const sy = panelH / prev.h;
     st.x *= sx;
-    st.y *= sy;
+    st.y = (st.y + st.h / 2) * sy - st.h * sx / 2;
     st.w *= sx;
-    st.h *= sy;
+    st.h = st.w * st.natH / st.natW;
     split3ClampMove(which, st, panelW, panelH);
     split3RememberViewSize(which, panelW, panelH);
     split3ShowItem(which);
@@ -158,43 +152,7 @@ function split3SyncGallerySelection() {
 
 function split3SetItemFromStoredName(which, storedName) {
   const el = which === 'a' ? split3ItemA : (which === 'b' ? split3ItemB : split3ItemC);
-  if (!el) return;
-
-  const img = el.querySelector('img.split-img');
-  if (!img) return;
-
-  const item = split3State.history.find(x => x && x.storedName === storedName);
-  if (!item) {
-    el.hidden = true;
-    return;
-  }
-
-  const url = splitGetOriginalUrl(item);
-  if (!url) {
-    el.hidden = true;
-    return;
-  }
-
-  const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
-  st.storedName = item.storedName;
-  st.url = url;
-
-  el.hidden = false;
-  split3BringToFront(which);
-
-  img.onload = () => {
-    st.natW = img.naturalWidth || 0;
-    st.natH = img.naturalHeight || 0;
-    // Replacing one slot should not reset neighboring slot transforms.
-    split3LayoutDefaultFor(which);
-  };
-
-  img.onerror = () => {
-    if (split3Hint) split3Hint.textContent = t('Failed to load image for Split3.');
-  };
-
-  img.src = url;
-  img.alt = item.originalName || item.storedName || '';
+  loadSplitSlot(split3State, which, storedName, el, split3ApplyBtn, split3Hint, split3LayoutDefaultFor);
 }
 
 async function openSplit3Modal() {
@@ -210,7 +168,12 @@ async function openSplit3Modal() {
 
   if (split3Hint) split3Hint.textContent = t('Loading list...');
 
-  split3State.history = await fetchHistoryRaw();
+  split3ApplyBtn.disabled = true;
+  const controller = new AbortController();
+  split3State.loading = controller;
+  const history = await fetchHistoryRaw(controller.signal);
+  if (controller.signal.aborted) return;
+  split3State.history = history;
   const candidates = split3State.history.filter(it => !!(it && it.originalRelativePath && it.imageWidth && it.imageHeight));
 
   if (split3Gallery) {
@@ -222,7 +185,7 @@ async function openSplit3Modal() {
       btn.className = 'split-thumb';
       btn.dataset.sn = it.storedName;
       btn.title = it.originalName || it.storedName || '';
-      btn.setAttribute('aria-label', `Выбрать изображение ${it.originalName || it.storedName || ''}`);
+      btn.setAttribute('aria-label', `${t('Выбрать изображение')} ${it.originalName || it.storedName || ''}`);
 
       const img = document.createElement('img');
       img.alt = it.originalName || it.storedName || '';
@@ -277,15 +240,16 @@ async function openSplit3Modal() {
       : t('No uploaded images.');
   }
 
-  if (split3ApplyBtn) {
-    split3ApplyBtn.disabled = candidates.length === 0;
-  }
 }
 
 function closeSplit3Modal() {
   if (!split3Modal) return;
   split3Modal.hidden = true;
   split3State.open = false;
+  split3State.busy?.abort();
+  split3State.busy = null;
+  split3State.loading?.abort();
+  split3State.loading = null;
   split3State.action = null;
 
   if (split3ItemA) split3ItemA.hidden = true;
@@ -298,16 +262,17 @@ function closeSplit3Modal() {
   if (split3TargetImgB) split3TargetImgB.removeAttribute('src');
   if (split3TargetImgC) split3TargetImgC.removeAttribute('src');
 
-  // stop image loading
   for (const el of [split3ItemA, split3ItemB, split3ItemC]) {
-    if (!el) continue;
-    const img = el.querySelector('img.split-img');
-    if (img) img.removeAttribute('src');
+    const img = el?.querySelector('img.split-img');
+    if (!img) continue;
+    img.onload = img.onerror = null;
+    img.removeAttribute('src');
+    split3State[el.dataset.i].natW = 0;
   }
 }
 
 async function applySplit3() {
-  if (!split3State.open) return;
+  if (!split3State.open || split3ApplyBtn.disabled) return;
 
   const a = split3State.a;
   const b = split3State.b;
@@ -336,44 +301,8 @@ async function applySplit3() {
     c: { x: c.x, y: c.y, w: c.w, h: c.h, viewW: panelC.w, viewH: panelC.h }
   };
 
-  try {
-    if (split3ApplyBtn) split3ApplyBtn.disabled = true;
-    setBusy(true);
-    if (split3Hint) split3Hint.textContent = t('Merging...');
-
-    const res = await fetch(toAbsoluteUrl('split3'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req)
-    });
-
-    const text = await res.text();
-    let data;
-    try { data = JSON.parse(text); } catch { data = text; }
-
-    if (!res.ok) {
-      if (split3Hint) split3Hint.textContent = t('Split3 error.');
-      showResult(data);
-      return;
-    }
-
-    showResult(data);
-
-    // Split3 output is independent, but sources may change; still bump cache for involved sources.
-    cacheBust.set(a.storedName, Date.now());
-    cacheBust.set(b.storedName, Date.now());
-    cacheBust.set(c.storedName, Date.now());
-    await loadComposites();
-
-    hint.textContent = t('Split3 created.');
-    closeSplit3Modal();
-  } catch (e) {
-    if (split3Hint) split3Hint.textContent = t('Split3 error.');
-    showResult(String(e));
-  } finally {
-    setBusy(false);
-    if (split3ApplyBtn) split3ApplyBtn.disabled = false;
-  }
+  await saveComposition(split3State, split3ApplyBtn, split3Hint, 'split3', req,
+    'Merging...', 'Split3 created.', 'Split3 error.', closeSplit3Modal);
 }
 
 function wireSplit3UI() {
@@ -419,56 +348,11 @@ function wireSplit3UI() {
   const wireItem = (which, el) => {
     if (!el) return;
 
-    el.addEventListener('pointerdown', (e) => {
-      if (!split3State.open) return;
-
-      const t = e.target;
-      let handle = t && t.dataset ? t.dataset.h : null;
-      const p = split3GetPointerPosInPanel(which, e);
-
-      const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
-      if (!st || !st.url) return;
-
-      split3BringToFront(which);
-      split3State.pickTarget = which;
-      if (split3PickTargetA) split3PickTargetA.classList.toggle('is-active', which === 'a');
-      if (split3PickTargetB) split3PickTargetB.classList.toggle('is-active', which === 'b');
-      if (split3PickTargetC) split3PickTargetC.classList.toggle('is-active', which === 'c');
-
-      // If not on a handle element - allow resize by grabbing ANY point near the edges.
-      if (!handle) {
-        const localX = p.x - st.x;
-        const localY = p.y - st.y;
-        handle = detectEdgeHandle(localX, localY, st.w, st.h, 12).handle;
-      }
-
-      if (handle) {
-        split3State.action = {
-          type: 'resize',
-          which,
-          handle,
-          startX: p.x,
-          startY: p.y,
-          startRect: { x: st.x, y: st.y, w: st.w, h: st.h }
-        };
-      } else {
-        split3State.action = {
-          type: 'move',
-          which,
-          offsetX: p.x - st.x,
-          offsetY: p.y - st.y
-        };
-      }
-
-      try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      e.preventDefault();
-    });
-
     el.addEventListener('pointermove', (e) => {
       if (!split3State.open) return;
 
       const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
-      if (!st || !st.url) return;
+      if (!st?.natW) return;
 
       const p = split3GetPointerPosInPanel(which, e);
 
@@ -485,27 +369,66 @@ function wireSplit3UI() {
         }
         return;
       }
+    });
 
-      if (split3State.action.which !== which) return;
+    wireImageDrag(el, split3State, e => {
+      const t = e.target;
+      let handle = t && t.dataset ? t.dataset.h : null;
+      const p = split3GetPointerPosInPanel(which, e);
+
+      const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
+      if (!st?.natW) return;
+
+      split3BringToFront(which);
+      setPickTarget(which);
+
+      // If not on a handle element - allow resize by grabbing ANY point near the edges.
+      if (!handle) {
+        const localX = p.x - st.x;
+        const localY = p.y - st.y;
+        handle = detectEdgeHandle(localX, localY, st.w, st.h, 12).handle;
+      }
+
+      if (handle) {
+        return {
+          type: 'resize',
+          which,
+          handle,
+          startX: p.x,
+          startY: p.y,
+          startRect: { x: st.x, y: st.y, w: st.w, h: st.h }
+        };
+      } else {
+        return {
+          type: 'move',
+          which,
+          offsetX: p.x - st.x,
+          offsetY: p.y - st.y
+        };
+      }
+    }, (e, action) => {
+      const st = split3State[which];
+      const p = split3GetPointerPosInPanel(which, e);
+      if (action.which !== which) return;
 
       const { w: panelW, h: panelH } = split3GetPanelSize(which);
       if (!panelW || !panelH) return;
 
-      if (split3State.action.type === 'move') {
-        st.x = p.x - split3State.action.offsetX;
-        st.y = p.y - split3State.action.offsetY;
+      if (action.type === 'move') {
+        st.x = p.x - action.offsetX;
+        st.y = p.y - action.offsetY;
         split3ClampMove(which, st, panelW, panelH);
         split3RememberViewSize(which, panelW, panelH);
         split3ShowItem(which);
         return;
       }
 
-      const dx = p.x - split3State.action.startX;
-      const dy = p.y - split3State.action.startY;
+      const dx = p.x - action.startX;
+      const dy = p.y - action.startY;
 
       const aspect = st.natW && st.natH ? (st.natW / st.natH) : 1;
-      const sr = split3State.action.startRect;
-      const h = String(split3State.action.handle || 'br');
+      const sr = action.startRect;
+      const h = String(action.handle || 'br');
 
       const dwX = (h.includes('l') ? -dx : dx);
       const dwY = (h.includes('t') ? -dy : dy) * aspect;
@@ -543,14 +466,6 @@ function wireSplit3UI() {
       split3ShowItem(which);
     });
 
-    const end = (e) => {
-      if (!split3State.action || split3State.action.which !== which) return;
-      split3State.action = null;
-      try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-    };
-
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
   };
 
   wireItem('a', split3ItemA);
@@ -559,10 +474,9 @@ function wireSplit3UI() {
 
   // Zoom по колёсику мыши в Split3 (увеличивает/уменьшает картинку под курсором)
   split3Stage.addEventListener('wheel', (e) => {
-    if (!split3State.open) return;
+    if (!split3State.open || split3State.busy) return;
 
     // выясняем, над какой третью сейчас курсор
-    const stageRect = split3Stage.getBoundingClientRect();
     const thirdA = getSplit3PanelRect('a');
     const thirdB = getSplit3PanelRect('b');
     const thirdC = getSplit3PanelRect('c');
@@ -573,7 +487,7 @@ function wireSplit3UI() {
     else which = 'c';
 
     const st = which === 'a' ? split3State.a : (which === 'b' ? split3State.b : split3State.c);
-    if (!st || !st.url) return;
+    if (!st?.natW) return;
 
     const { w: panelW, h: panelH } = split3GetPanelSize(which);
     if (!panelW || !panelH) return;

@@ -797,7 +797,7 @@ APP_BACKUP=""
 UNIT_BACKUP=""
 AUTH_ENV_BACKUP=""
 HAD_EXISTING_UNIT=0
-HAD_EXISTING_AUTH_ENV=0
+WAS_ACTIVE=0
 
 if [[ -e "$APP_DIR" ]]; then
   if [[ ! -d "$APP_DIR" || -L "$APP_DIR" ]]; then
@@ -810,13 +810,10 @@ if [[ -f "$SERVICE_UNIT_PATH" ]]; then
   HAD_EXISTING_UNIT=1
   UNIT_BACKUP="${SERVICE_UNIT_PATH}.bak-$(date +%Y%m%d-%H%M%S)-$$"
   cp -a -- "$SERVICE_UNIT_PATH" "$UNIT_BACKUP"
-  if systemctl is-active --quiet "$SERVICE_UNIT"; then
-    systemctl stop "$SERVICE_UNIT"
-  fi
+  if systemctl is-active --quiet "$SERVICE_UNIT"; then WAS_ACTIVE=1; fi
 fi
 
 if [[ -f "$AUTH_ENV_FILE" && ! -L "$AUTH_ENV_FILE" ]]; then
-  HAD_EXISTING_AUTH_ENV=1
   AUTH_ENV_BACKUP="${AUTH_ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)-$$"
   cp -a -- "$AUTH_ENV_FILE" "$AUTH_ENV_BACKUP"
 elif [[ -e "$AUTH_ENV_FILE" ]]; then
@@ -826,53 +823,59 @@ fi
 
 if [[ -e "$APP_DIR" ]]; then
   APP_BACKUP="${APP_DIR}.bak-$(date +%Y%m%d-%H%M%S)-$$"
-  echo "Creating mandatory app backup by rename: $APP_BACKUP"
-  if ! mv -- "$APP_DIR" "$APP_BACKUP"; then
-    echo "ERROR: mandatory app backup failed." >&2
-    if [[ "$HAD_EXISTING_UNIT" -eq 1 ]]; then systemctl start "$SERVICE_UNIT" || true; fi
-    exit 1
-  fi
 fi
-
-mv -- "$STAGING_DIR" "$APP_DIR"
-STAGING_DIR=""
-install -o root -g root -m 0644 "$UNIT_STAGING" "$SERVICE_UNIT_PATH"
-rm -f -- "$UNIT_STAGING"
-install -o root -g root -m 0600 "$AUTH_ENV_STAGING" "$AUTH_ENV_FILE"
-rm -f -- "$AUTH_ENV_STAGING"
 
 rollback_install() {
+  local switched=0
   echo "Deployment failed; rolling back ${SERVICE_UNIT}..." >&2
-  systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
-  rm -rf -- "$APP_DIR"
-  if [[ -n "$APP_BACKUP" && -d "$APP_BACKUP" ]]; then
-    mv -- "$APP_BACKUP" "$APP_DIR"
+  # The staged directory disappears only once the new app has been switched in.
+  if [[ ! -d "$STAGING_DIR" && -d "$APP_DIR" ]]; then
+    if [[ ( -n "$APP_BACKUP" && ( ! -d "$APP_BACKUP" || -L "$APP_BACKUP" ) ) ||
+          ( -n "$UNIT_BACKUP" && ! -f "$UNIT_BACKUP" ) ||
+          ( -n "$AUTH_ENV_BACKUP" && ! -f "$AUTH_ENV_BACKUP" ) ]]; then
+      echo "ERROR: rollback backup missing, keeping current installation." >&2
+      if [[ "$WAS_ACTIVE" -eq 0 ]]; then systemctl stop "$SERVICE_UNIT" || true; fi
+      return 1
+    fi
+    if ! systemctl stop "$SERVICE_UNIT" >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_UNIT"; then return 1; fi
+    if [[ "$HAD_EXISTING_UNIT" -eq 0 ]]; then systemctl disable "$SERVICE_UNIT" >/dev/null 2>&1 || true; fi
+    mv -T -- "$APP_DIR" "$STAGING_DIR" || return 1
+    switched=1
   fi
-  if [[ "$HAD_EXISTING_UNIT" -eq 1 && -f "$UNIT_BACKUP" ]]; then
-    mv -- "$UNIT_BACKUP" "$SERVICE_UNIT_PATH"
-  else
-    rm -f -- "$SERVICE_UNIT_PATH"
+  if [[ -n "$APP_BACKUP" && ! -e "$APP_DIR" ]]; then
+    mv -T -- "$APP_BACKUP" "$APP_DIR" || return 1
   fi
-  if [[ "$HAD_EXISTING_AUTH_ENV" -eq 1 && -f "$AUTH_ENV_BACKUP" ]]; then
-    mv -- "$AUTH_ENV_BACKUP" "$AUTH_ENV_FILE"
-  else
-    rm -f -- "$AUTH_ENV_FILE"
+  if [[ "$switched" -eq 1 ]]; then
+    if [[ -n "$UNIT_BACKUP" ]]; then
+      mv -T -- "$UNIT_BACKUP" "$SERVICE_UNIT_PATH" || return 1
+    else
+      rm -f -- "$SERVICE_UNIT_PATH" || return 1
+    fi
+    if [[ -n "$AUTH_ENV_BACKUP" ]]; then
+      mv -T -- "$AUTH_ENV_BACKUP" "$AUTH_ENV_FILE" || return 1
+    else
+      rm -f -- "$AUTH_ENV_FILE" || return 1
+    fi
+    systemctl daemon-reload || return 1
   fi
-  systemctl daemon-reload || true
-  if [[ "$HAD_EXISTING_UNIT" -eq 1 ]]; then
-    systemctl start "$SERVICE_UNIT" || true
-  else
-    systemctl disable "$SERVICE_UNIT" >/dev/null 2>&1 || true
-  fi
+  if [[ "$WAS_ACTIVE" -eq 1 ]]; then systemctl start "$SERVICE_UNIT"; fi
 }
 
-if ! systemctl daemon-reload \
-  || ! systemctl enable "$SERVICE_UNIT" \
-  || ! systemctl start "$SERVICE_UNIT" \
-  || ! wait_for_application; then
-  rollback_install
-  exit 1
+trap 'if rollback_install; then cleanup_staging; else echo "ERROR: rollback failed for $SERVICE_UNIT, retaining recovery files." >&2; fi' EXIT
+if [[ "$WAS_ACTIVE" -eq 1 ]]; then systemctl stop "$SERVICE_UNIT"; fi
+if [[ -n "$APP_BACKUP" ]]; then
+  echo "Creating mandatory app backup by rename: $APP_BACKUP"
+  mv -T -- "$APP_DIR" "$APP_BACKUP"
 fi
+mv -T -- "$STAGING_DIR" "$APP_DIR"
+install -o root -g root -m 0644 "$UNIT_STAGING" "$SERVICE_UNIT_PATH"
+install -o root -g root -m 0600 "$AUTH_ENV_STAGING" "$AUTH_ENV_FILE"
+systemctl daemon-reload
+if [[ "$HAD_EXISTING_UNIT" -eq 0 ]]; then systemctl enable "$SERVICE_UNIT"; fi
+systemctl start "$SERVICE_UNIT"
+wait_for_application
+if [[ "$HAD_EXISTING_UNIT" -eq 1 && "$WAS_ACTIVE" -eq 0 ]]; then systemctl stop "$SERVICE_UNIT"; fi
+trap cleanup_staging EXIT
 
 if [[ -n "$UNIT_BACKUP" ]]; then
   rm -f -- "$UNIT_BACKUP"
@@ -882,7 +885,11 @@ if [[ -n "$AUTH_ENV_BACKUP" ]]; then
 fi
 
 echo ""
-echo "OK. Service started: ${SERVICE_UNIT} (listening on 127.0.0.1:${PORT})"
+if [[ "$HAD_EXISTING_UNIT" -eq 1 && "$WAS_ACTIVE" -eq 0 ]]; then
+  echo "OK. Service verified and left stopped: ${SERVICE_UNIT}"
+else
+  echo "OK. Service started: ${SERVICE_UNIT} (listening on 127.0.0.1:${PORT})"
+fi
 echo "Installed to: ${BASE_DIR}"
 echo "  app:     ${APP_DIR}"
 echo "  storage: ${DATA_DIR}"

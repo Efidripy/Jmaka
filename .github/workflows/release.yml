@@ -92,6 +92,9 @@ jobs:
       - name: Build
         run: dotnet build Jmaka.slnx -c Release --no-restore
 
+      - name: Install media tools and ShellCheck
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg shellcheck
+
       - name: Test
         run: dotnet test Jmaka.slnx -c Release --no-build --no-restore
 
@@ -143,6 +146,10 @@ jobs:
             > artifacts/release-provenance.json
 
           sha256sum artifacts/release-provenance.json > artifacts/release-provenance.json.sha256
+
+      - name: Verify release archive and deployment scripts
+        shell: pwsh
+        run: ./tests/deploy-safety-contract.ps1
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

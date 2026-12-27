@@ -10,6 +10,8 @@ ASP.NET Core API и web-интерфейс для обработки изобр�
 - Тесты: `tests/Jmaka.Api.Tests/`.
 - Color management: `docs/COLOR_MANAGEMENT.md`.
 - Основной pipeline: `ImagePipelineService.NormalizeToSrgb()`.
+- Импорт AVIF и HEIC — `src/Jmaka.Api/Services/HeifImageDecoder.cs` и [ADR-0004](docs/decisions/0004-avif-heic-import.md).
+- Видеоредактор — `wwwroot/features/videoedit/tool.js`, `Services/VideoExportPlan.cs`, `Services/FfmpegJobQueueService.cs`, `Services/VideoLibrary.cs` в проекте API. Контракт и проверки описаны в [ADR-0005](docs/decisions/0005-video-timeline-export.md).
 
 ## Ограничения
 
@@ -37,4 +39,4 @@ dotnet test
 
 InstallKit: `E:\GitHub\repos\InstallKit\adapters\jmaka\adapter.sh`.
 
-Стек: C#, .NET 10, ASP.NET Core, ImageSharp, xUnit.
+Стек: C#, .NET 10, ASP.NET Core, ImageSharp, LibHeifSharp, libheif, xUnit, Playwright.

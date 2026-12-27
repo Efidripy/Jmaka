@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
-using System.Text.Json;
 using System.Threading.Channels;
 using Jmaka.Api.Storage;
 
@@ -33,6 +32,7 @@ internal interface IUploadNormalizeQueue
     UploadNormalizeJobState? Enqueue(string originalName, string uploadTempPath, string storedName, string outputPath, double durationSeconds);
     UploadNormalizeJobState? Get(Guid jobId);
     bool Cancel(Guid jobId);
+    bool IsPathInUse(string path);
 }
 
 internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNormalizeQueue
@@ -42,7 +42,7 @@ internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNo
     private readonly ILogger<UploadNormalizeQueueService> _logger;
     private readonly Channel<Guid> _queue = Channel.CreateBounded<Guid>(new BoundedChannelOptions(QueueCapacity)
     {
-        FullMode = BoundedChannelFullMode.DropWrite,
+        FullMode = BoundedChannelFullMode.Wait,
         SingleReader = true,
         SingleWriter = false
     });
@@ -97,108 +97,174 @@ internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNo
                 DurationSeconds = durationSeconds,
                 Status = UploadNormalizeJobStatus.QUEUED
             };
-            if (!_queue.Writer.TryWrite(job.JobId)) return null;
             _jobs[job.JobId] = job;
-            PersistJobs();
+            if (!_queue.Writer.TryWrite(job.JobId))
+            {
+                _jobs.TryRemove(job.JobId, out _);
+                return null;
+            }
+            try { PersistJobs(); }
+            catch
+            {
+                _jobs.TryRemove(job.JobId, out _);
+                throw;
+            }
             return job;
         }
     }
 
     public UploadNormalizeJobState? Get(Guid jobId) => _jobs.TryGetValue(jobId, out var job) ? job : null;
 
+    public bool IsPathInUse(string path) => _jobs.Values.Any(job =>
+        job.Status is UploadNormalizeJobStatus.QUEUED or UploadNormalizeJobStatus.RUNNING &&
+        (MediaTools.SamePath(job.UploadTempPath, path) || MediaTools.SamePath(job.OutputPath, path) ||
+         MediaTools.SamePath(job.OutputPath + ".part", path) || MediaTools.SamePath(job.OutputPath + ".timing.part", path)));
+
     public bool Cancel(Guid jobId)
     {
-        if (!_jobs.TryGetValue(jobId, out var job) || job.Status is not (UploadNormalizeJobStatus.QUEUED or UploadNormalizeJobStatus.RUNNING))
-            return false;
-        if (_running.TryRemove(jobId, out var cts)) cts.Cancel();
-        job.Status = UploadNormalizeJobStatus.CANCELED;
-        job.Error = "canceled_by_user";
-        job.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        PersistJobs();
-        return true;
+        lock (_admissionGate)
+        {
+            if (!_jobs.TryGetValue(jobId, out var job)) return false;
+            var queued = job.Status == UploadNormalizeJobStatus.QUEUED;
+            if (!queued && (job.Status != UploadNormalizeJobStatus.RUNNING || !_running.ContainsKey(jobId))) return false;
+            job.Status = UploadNormalizeJobStatus.CANCELED;
+            job.Error = "canceled_by_user";
+            job.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            if (queued) TryDelete(job.UploadTempPath);
+            else _running[jobId].Cancel();
+            PersistJobs();
+            return true;
+        }
+    }
+
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await _jobStore.InitializeAsync(cancellationToken);
+        await _historyStore.InitializeAsync(cancellationToken);
+        var persisted = await _jobStore.ReadAsync(cancellationToken);
+        foreach (var job in persisted.OrderBy(x => x.CreatedAtUtc))
+        {
+            _jobs[job.JobId] = job;
+            if (job.Status == UploadNormalizeJobStatus.QUEUED && job.TtlAtUtc > DateTimeOffset.UtcNow &&
+                _queue.Writer.TryWrite(job.JobId)) continue;
+            if (job.Status is UploadNormalizeJobStatus.RUNNING or UploadNormalizeJobStatus.QUEUED)
+            {
+                job.Error = job.Status == UploadNormalizeJobStatus.RUNNING ? "service_restarted" :
+                    job.TtlAtUtc <= DateTimeOffset.UtcNow ? "job_expired" : "queue_full";
+                job.Status = UploadNormalizeJobStatus.FAILED;
+                job.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                TryDelete(job.UploadTempPath);
+                TryDelete(job.OutputPath + ".part");
+                TryDelete(job.OutputPath + ".timing.part");
+            }
+        }
+        await PersistJobsAsync(cancellationToken);
+        await base.StartAsync(cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await _jobStore.InitializeAsync(stoppingToken);
-        await _historyStore.InitializeAsync(stoppingToken);
-        var persisted = await _jobStore.ReadAsync(stoppingToken);
-        foreach (var job in persisted)
-        {
-            if (job.Status == UploadNormalizeJobStatus.RUNNING)
-            {
-                job.Status = UploadNormalizeJobStatus.FAILED;
-                job.Error = "service_restarted";
-            }
-            _jobs[job.JobId] = job;
-            if (job.Status == UploadNormalizeJobStatus.QUEUED && job.TtlAtUtc > DateTimeOffset.UtcNow)
-                _queue.Writer.TryWrite(job.JobId);
-        }
-        await PersistJobsAsync(stoppingToken);
-
         await foreach (var jobId in _queue.Reader.ReadAllAsync(stoppingToken))
         {
-            if (!_jobs.TryGetValue(jobId, out var job) || job.Status != UploadNormalizeJobStatus.QUEUED) continue;
-            if (job.TtlAtUtc <= DateTimeOffset.UtcNow)
-            {
-                job.Status = UploadNormalizeJobStatus.FAILED;
-                job.Error = "job_expired";
-                TryDelete(job.UploadTempPath);
-                await PersistJobsAsync(stoppingToken);
-                continue;
-            }
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            _running[jobId] = linked;
+            UploadNormalizeJobState? job;
+            lock (_admissionGate)
+            {
+                if (!_jobs.TryGetValue(jobId, out job) || job.Status != UploadNormalizeJobStatus.QUEUED) continue;
+                if (job.TtlAtUtc <= DateTimeOffset.UtcNow)
+                {
+                    job.Status = UploadNormalizeJobStatus.FAILED;
+                    job.Error = "job_expired";
+                    TryDelete(job.UploadTempPath);
+                    PersistJobs();
+                    continue;
+                }
+                _running[jobId] = linked;
+                job.Status = UploadNormalizeJobStatus.RUNNING;
+                job.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            }
             await ExecuteJobAsync(job, linked.Token);
-            _running.TryRemove(jobId, out _);
-            await PersistJobsAsync(stoppingToken);
+            await PersistJobsAsync(CancellationToken.None);
         }
     }
 
     private async Task ExecuteJobAsync(UploadNormalizeJobState job, CancellationToken ct)
     {
-        job.Status = UploadNormalizeJobStatus.RUNNING;
-        job.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        await PersistJobsAsync(ct);
+        var partPath = job.OutputPath + ".part";
+        var correctedPath = job.OutputPath + ".timing.part";
+        var published = false;
         try
         {
+            await PersistJobsAsync(ct);
+            // Some raw WebM/MKV streams have no declared duration. In that case the encoded picture sets the boundary.
+            var source = await MediaTools.ReadVideoTimingAsync(job.UploadTempPath, ct, allowMissingDuration: true);
             var args = new[]
             {
-                "-y", "-progress", "pipe:2", "-nostats", "-i", job.UploadTempPath,
+                "-y", "-nostdin", "-progress", "pipe:2", "-nostats", "-copyts", "-i", job.UploadTempPath,
                 "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "superfast",
-                "-crf", "24", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", job.OutputPath
+                "-crf", "24", "-pix_fmt", "yuv420p", "-vf", "setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-af", MediaTools.AlignAudio(source.Start, source.Duration), "-shortest",
+                "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4", partPath
             };
             var result = await RunAsync("ffmpeg", args, job, ct);
-            if (!result.Success || !File.Exists(job.OutputPath)) throw new InvalidOperationException(result.Error ?? "ffmpeg normalize failed");
-            var outputSize = new FileInfo(job.OutputPath).Length;
+            if (!result.Success || !File.Exists(partPath)) throw new InvalidOperationException(result.Error ?? "ffmpeg normalize failed");
+            var timing = await MediaTools.ReadVideoTimingAsync(partPath, ct);
+            if (timing.AudioTracks.Count != source.AudioTracks.Count || !timing.AudioTracks.All(timing.IsAligned))
+            {
+                // -shortest can keep buffered AAC packets after the last picture. Reuse the encoded video
+                // and align the original tracks once, without an additional generation of AAC compression.
+                var correction = new[]
+                {
+                    "-y", "-nostdin", "-progress", "pipe:2", "-nostats", "-copyts", "-i", partPath, "-i", job.UploadTempPath,
+                    "-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-af", MediaTools.AlignAudio(source.Start, timing.Duration),
+                    "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4", correctedPath
+                };
+                result = await RunAsync("ffmpeg", correction, job, ct);
+                if (!result.Success) throw new InvalidOperationException(result.Error ?? "ffmpeg audio alignment failed");
+                timing = await MediaTools.ReadVideoTimingAsync(correctedPath, ct);
+                if (timing.AudioTracks.Count != source.AudioTracks.Count || !timing.AudioTracks.All(timing.IsAligned))
+                    throw new InvalidDataException("Normalized audio does not match the video timeline.");
+                File.Move(correctedPath, partPath, overwrite: true);
+            }
+            var outputSize = new FileInfo(partPath).Length;
+            job.DurationSeconds = timing.Duration;
+            lock (_admissionGate)
+            {
+                ct.ThrowIfCancellationRequested();
+                _running.TryRemove(job.JobId, out _);
+                File.Move(partPath, job.OutputPath);
+                published = true;
+            }
             var relativePath = $"video/{job.StoredName}";
             await _historyStore.UpdateAsync(items =>
             {
-                items.Add(new VideoHistoryItem("upload", job.StoredName, job.OriginalName, DateTimeOffset.UtcNow, outputSize, relativePath, job.DurationSeconds));
+                items.Add(new VideoHistoryItem("upload", job.StoredName, job.OriginalName, DateTimeOffset.UtcNow,
+                    outputSize, relativePath, job.DurationSeconds, timing.AudioTracks.Count));
                 return items;
             }, ct);
             job.ProgressPercent = 100;
-            job.Status = UploadNormalizeJobStatus.SUCCEEDED;
             job.RelativePath = relativePath;
             job.Size = outputSize;
             job.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            job.Status = UploadNormalizeJobStatus.SUCCEEDED;
         }
         catch (OperationCanceledException)
         {
-            TryDelete(job.OutputPath);
             job.Status = UploadNormalizeJobStatus.CANCELED;
             job.Error = "canceled";
         }
         catch (Exception exception)
         {
-            TryDelete(job.OutputPath);
             job.Status = UploadNormalizeJobStatus.FAILED;
-            job.Error = exception.Message;
+            job.Error = "video_normalization_failed";
             _logger.LogError(exception, "Video upload normalization failed for {JobId}", job.JobId);
         }
         finally
         {
+            lock (_admissionGate) _running.TryRemove(job.JobId, out _);
+            if (published && job.Status != UploadNormalizeJobStatus.SUCCEEDED) TryDelete(job.OutputPath);
+            TryDelete(partPath);
+            TryDelete(correctedPath);
             job.UpdatedAtUtc = DateTimeOffset.UtcNow;
             TryDelete(job.UploadTempPath);
         }
@@ -206,32 +272,32 @@ internal sealed class UploadNormalizeQueueService : BackgroundService, IUploadNo
 
     private static async Task<(bool Success, string? Error)> RunAsync(string fileName, IEnumerable<string> args, UploadNormalizeJobState job, CancellationToken ct)
     {
-        using var process = new Process { StartInfo = new ProcessStartInfo(fileName) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true } };
+        using var process = new Process { StartInfo = new ProcessStartInfo(fileName) { RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true } };
         foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
         process.Start();
         using var registration = ct.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
         var error = new StringBuilder();
-        while (await process.StandardError.ReadLineAsync(ct) is { } line)
+        while (await process.StandardError.ReadLineAsync() is { } line)
         {
             if (error.Length < MaxErrorChars) error.AppendLine(line[..Math.Min(line.Length, MaxErrorChars - error.Length)]);
             if (line.StartsWith("out_time_ms=", StringComparison.Ordinal) && job.DurationSeconds > 0 && long.TryParse(line[12..], CultureInfo.InvariantCulture, out var micros))
                 job.ProgressPercent = Math.Clamp((int)Math.Round(micros / 1_000_000d / job.DurationSeconds * 100d), 0, 99);
         }
-        await process.WaitForExitAsync(ct);
+        await process.WaitForExitAsync();
+        ct.ThrowIfCancellationRequested();
         return (process.ExitCode == 0, error.Length == 0 ? null : error.ToString());
     }
 
     private void PersistJobs() => PersistJobsAsync(CancellationToken.None).GetAwaiter().GetResult();
 
-    private Task PersistJobsAsync(CancellationToken ct)
+    private Task PersistJobsAsync(CancellationToken ct) => _jobStore.UpdateAsync(current =>
     {
-        var retained = _jobs.Values
-            .Where(x => x.TtlAtUtc > DateTimeOffset.UtcNow || x.Status is UploadNormalizeJobStatus.QUEUED or UploadNormalizeJobStatus.RUNNING)
-            .OrderByDescending(x => x.CreatedAtUtc)
-            .Take(200)
-            .ToList();
-        return _jobStore.WriteAsync(retained, ct);
-    }
+        var completed = _jobs.Values.Where(x => x.Status is not (UploadNormalizeJobStatus.QUEUED or UploadNormalizeJobStatus.RUNNING))
+            .OrderByDescending(x => x.CreatedAtUtc);
+        foreach (var job in completed.Where((x, index) => index >= 200 || x.TtlAtUtc <= DateTimeOffset.UtcNow))
+            _jobs.TryRemove(job.JobId, out _);
+        return _jobs.Values.ToList();
+    }, ct);
 
     private static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
 }

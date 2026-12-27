@@ -1,5 +1,5 @@
-// Jmaka frontend version: 0.5.3
-let APP_VERSION = '0.5.3';
+// Jmaka frontend version: 0.6.0
+let APP_VERSION = '0.6.0';
 
 const fileInput = document.getElementById('fileInput');
 const saveBtn = document.getElementById('saveBtn');
@@ -35,8 +35,22 @@ const sizeBtns = sizeButtons ? Array.from(sizeButtons.querySelectorAll('button.s
 const LANGUAGE_KEY = 'jmaka_language';
 const UI_TEXTS = {
   ru: {
+    video_size_limit_too_small: 'Лимит слишком мал. Укоротите монтаж или увеличьте лимит.',
+    video_size_limit_exceeded: 'Файл превысил лимит и не опубликован. Укоротите монтаж или увеличьте лимит.',
+    video_invalid_segments: 'Проверьте границы отрезков.',
+    video_duration_unavailable: 'Не удалось определить длительность. Обновите список исходников.',
+    video_audio_track_unavailable: 'У клипа нет выбранной дорожки. Выберите другую.',
+    video_in_use: 'Файл занят. Дождитесь окончания обработки или отмените задачу.',
+    video_file_locked: 'Файл заблокирован. Закройте его и повторите удаление.',
+    video_delete_failed: 'Не удалось удалить видео. Обновите список и повторите попытку.',
+    video_not_found: 'Файл не найден. Обновите список.',
+    invalid_video_name: 'Не удалось определить файл. Обновите список.',
     loading: 'Загрузка...',
     loadError: 'Ошибка загрузки.',
+    invalid_image: 'Проверьте формат и размер файла. TIFF, анимация и серии снимков не поддерживаются.',
+    heif_unavailable: 'Сервер временно не может открыть AVIF и HEIC. Загрузите JPEG или PNG.',
+    video_normalization_failed: 'Не удалось подготовить файл. Проверьте формат видео.',
+    video_processing_failed: 'Не удалось собрать видео. Проверьте исходники и выбранные отрезки.',
     videoUploadHint: 'Загрузите видео и перетащите границы на таймлайне.',
     videoUploading: 'Загружаю видео...',
     videoUploaded: 'Видео загружено. Выберите отрезки на таймлайне и нажмите Сделать.',
@@ -67,8 +81,22 @@ const UI_TEXTS = {
     languageLabel: 'Выбор языка'
   },
   'en-US': {
+    video_size_limit_too_small: 'Shorten the edit or raise the size limit.',
+    video_size_limit_exceeded: 'File too large to publish. Shorten the edit or raise the limit.',
+    video_invalid_segments: 'Check segment boundaries.',
+    video_duration_unavailable: 'Duration unavailable. Refresh the source list.',
+    video_audio_track_unavailable: 'Audio track not found. Choose another.',
+    video_in_use: 'File in use. Wait for processing or cancel the job.',
+    video_file_locked: 'File locked. Close it and retry deletion.',
+    video_delete_failed: 'Could not delete the video. Refresh and retry.',
+    video_not_found: 'File not found. Refresh the list.',
+    invalid_video_name: 'Could not identify the file. Refresh the list.',
     loading: 'Loading...',
     loadError: 'Loading error.',
+    invalid_image: 'Check the file format and size. TIFF, animations and image sequences are not supported.',
+    heif_unavailable: 'The server cannot open AVIF or HEIC right now. Upload a JPEG or PNG.',
+    video_normalization_failed: 'Could not prepare the file. Check the video format.',
+    video_processing_failed: 'Could not render the video. Check the sources and selected segments.',
     videoUploadHint: 'Upload a video and drag the segment boundaries on the timeline.',
     videoUploading: 'Uploading video...',
     videoUploaded: 'Video uploaded. Select segments on the timeline and click Process.',
@@ -99,8 +127,22 @@ const UI_TEXTS = {
     languageLabel: 'Language selector'
   },
   'es-ES': {
+    video_size_limit_too_small: 'Acorta el montaje o aumenta el límite.',
+    video_size_limit_exceeded: 'El archivo supera el límite y no se publicó. Acorta el montaje o aumenta el límite.',
+    video_invalid_segments: 'Revisa los límites de los segmentos.',
+    video_duration_unavailable: 'Duración no disponible. Actualiza la lista de originales.',
+    video_audio_track_unavailable: 'Pista no disponible. Elige otra.',
+    video_in_use: 'Archivo en uso. Espera al final o cancela la tarea.',
+    video_file_locked: 'Archivo bloqueado. Ciérralo y vuelve a intentar eliminarlo.',
+    video_delete_failed: 'No se pudo eliminar el vídeo. Actualiza la lista y vuelve a intentarlo.',
+    video_not_found: 'Archivo no encontrado. Actualiza la lista.',
+    invalid_video_name: 'No se pudo identificar el archivo. Actualiza la lista.',
     loading: 'Cargando...',
     loadError: 'Error de carga.',
+    invalid_image: 'Comprueba el formato y el tamaño del archivo. No se admiten TIFF, animaciones ni secuencias de imágenes.',
+    heif_unavailable: 'El servidor no puede abrir AVIF ni HEIC en este momento. Sube un JPEG o PNG.',
+    video_normalization_failed: 'No se pudo preparar el archivo. Comprueba el formato de vídeo.',
+    video_processing_failed: 'No se pudo generar el vídeo. Comprueba los archivos y los segmentos seleccionados.',
     videoUploadHint: 'Sube un vídeo y arrastra los límites de los segmentos en la línea de tiempo.',
     videoUploading: 'Subiendo vídeo...',
     videoUploaded: 'Vídeo subido. Selecciona segmentos en la línea de tiempo y pulsa Procesar.',
@@ -134,6 +176,115 @@ const UI_TEXTS = {
 
 const PHRASE_TRANSLATIONS = {
   'en-US': {
+    'Видеоредактор': 'Video editor',
+    'Обрезка': 'Trim',
+    'Кадр': 'Framing',
+    'Отражение': 'Flip',
+    'Скорость': 'Speed',
+    'Загрузить шаблон': 'Upload overlay',
+    'Переименовать': 'Rename',
+    'Переименовать шаблон': 'Rename selected overlay',
+    'Удалить шаблон': 'Delete selected overlay',
+    'Шаблон': 'Overlay template',
+    'Без шаблона': 'No overlay',
+    'Добавить в монтаж': 'Add to timeline',
+    'Исходник': 'Source',
+    'К монтажу': 'Back to edit',
+    'Масштаб': 'Zoom',
+    'По центру': 'Center',
+    'Выбрать видео': 'Choose video',
+    'Расширить шкалу': 'Zoom in',
+    'Сжать шкалу': 'Zoom out',
+    'Клипы на таймлайне': 'Selected timeline clips',
+    'Колесо меняет масштаб, Shift с колесом сдвигает шкалу': 'Scroll to zoom, Shift + scroll to pan',
+    'Добавить клип в конец': 'Add video to end',
+    'Обзор таймлайна': 'Timeline overview',
+    'Разрезать здесь': 'Split here',
+    'Разрезать по курсору без потери кадров': 'Split at playhead without removing frames',
+    'Вернуть свободный участок': 'Restore an unused interval',
+    '+ Интервал': '+ Interval',
+    'Убрать выбранный отрезок': 'Remove selected segment',
+    '− Отрезок': 'Remove cut',
+    'Вся шкала': 'Fit timeline',
+    'Позиция в монтаже': 'Timeline position',
+    'Воспроизвести весь монтаж с начала': 'Play the entire edit from the start',
+    '▶ Монтаж': '▶ Play edit',
+    'Воспроизведение или пауза': 'Play or pause preview',
+    'Звуковая дорожка клипа': 'Clip audio track',
+    'Звук всего монтажа': 'Audio for the entire edit',
+    'Лимит размера Episod': 'Episod size',
+    'до 10 МиБ': 'Up to 10 MiB',
+    'до 20 МиБ': 'Up to 20 MiB',
+    'до 30 МиБ': 'Up to 30 MiB',
+    'Исходники': 'Originals',
+    'Результаты': 'Results',
+    'Загрузить': 'Upload',
+    'Сбросить клип': 'Reset clip',
+    'Сбросить монтаж': 'Reset edit',
+    'Отменить задачу': 'Cancel job',
+    'Расчёт параметров…': 'Estimating export…',
+    'Выберите исходник или загрузите видео': 'Choose a source or upload a video',
+    'кадр/с': 'fps',
+    'МиБ': 'MiB',
+    'КиБ': 'KiB',
+    'Нужно не менее': 'At least',
+    'Параметры будут проверены перед экспортом': 'Settings will be checked before export',
+    'клип': 'clip',
+    'клипа': 'clips',
+    'клипов': 'clips',
+    'Монтаж пуст': 'Empty timeline',
+    'Клип': 'Clip',
+    'Монтаж': 'Timeline preview',
+    'Экономный режим': 'Low memory mode',
+    'Вне монтажа': 'Library preview',
+    'Слишком узкая рамка': 'The frame is too narrow',
+    'Правки всех клипов и настройки монтажа сброшены': 'All clips and output settings reset',
+    'Правки клипа сброшены': 'Clip settings reset',
+    'Не удалось прослушать дорожку': 'Could not preview this audio track',
+    'Не удалось воспроизвести видео': 'Could not play video',
+    'Клип без звука': 'Silent clip',
+    'Дорожка': 'Track',
+    'Правки применяются к выбранному клипу': 'Editing the selected clip',
+    'Только просмотр. Состав монтажа не изменился.': 'Preview only. Your edit is unchanged.',
+    'Клип добавлен в монтаж': 'Clip added to timeline',
+    'Сначала загрузите видео': 'Upload a video first',
+    'Убрать из монтажа': 'Remove from edit',
+    'Удалить видео безвозвратно?': 'Permanently delete this video?',
+    'Видео удалено': 'Video deleted',
+    'Загрузок пока нет': 'No uploads yet',
+    'Результатов пока нет': 'No results yet',
+    'Скачать MP4': 'Download MP4',
+    'Удалить видео': 'Delete video',
+    'Связь прервалась. Повторяем запрос…': 'Connection lost. Retrying…',
+    'В очереди': 'Queued',
+    'Готово. Обновите список файлов.': 'Done. Refresh the file list.',
+    'Загружено в библиотеку. Монтаж не изменился.': 'Added to library. Your edit is unchanged.',
+    'Видео загружено': 'Video uploaded',
+    'Готово. Видео в списке результатов.': 'Done. Find the video in Results.',
+    'Задача отменена': 'Job canceled',
+    'Срок задания истёк': 'Job expired',
+    'Файл слишком большой': 'File too large',
+    'Слишком много запросов. Повторите позже.': 'Too many requests. Try again later.',
+    'Не получен номер задания': 'Missing job ID',
+    'Проверяем статус задания…': 'Checking job status…',
+    'Не удалось отменить задачу. Повторите попытку.': 'Could not cancel. Please retry.',
+    'Отправка…': 'Sending…',
+    'Готово': 'Ready',
+    'Загружаем шаблон…': 'Uploading overlay…',
+    'Шаблон загружен': 'Overlay uploaded',
+    'Ошибка изменения шаблона': 'Could not update overlay',
+    'Название шаблона': 'Overlay name',
+    'Переименовываем шаблон…': 'Renaming overlay…',
+    'Шаблон переименован': 'Overlay renamed',
+    'Удалить шаблон?': 'Delete the overlay?',
+    'Удаляем шаблон…': 'Deleting overlay…',
+    'Шаблон удалён': 'Overlay deleted',
+    'Первый исходник создаёт монтаж. Следующие клипы добавляйте кнопкой «+» на таймлайне.': 'The first source starts the edit. Use + on the timeline to add further clips.',
+    'Выберите точку и нажмите «Разрезать здесь». Перетащите границы или уберите ненужный отрезок.': 'Pick a point and select Split here. Drag the edges or remove a segment.',
+    'В окне «Кадр» выберите формат всего монтажа. Положение, масштаб, поворот, отражение, скорость и дорожка настраиваются для каждого клипа.': 'Choose the output format in Framing. Position, zoom, rotation, flip, speed and audio track are set per clip.',
+    '«Монтаж» воспроизводит все выбранные отрезки подряд. «Исходник» показывает файл без правок.': 'Play edit plays the selected segments in order. Source shows the unedited video.',
+    'Vidcov отключает звук. Для Episod выберите предел 10, 20 или 30 МиБ. Оценка размера появится в заголовке.': 'Vidcov mutes audio. Choose an Episod limit of 10, 20 or 30 MiB. The header shows the estimated size.',
+    'Закрытие окна не отменяет задачу. Откройте редактор снова, чтобы увидеть результат или отменить обработку.': 'Closing the editor keeps the job running. Reopen it to see the result or cancel.',
     'Загрузить изображение': 'Upload image',
     'Нажмите на дискету, перетащите файлы или вставьте из буфера обмена — и они загрузятся.': 'Click the disk icon, drag files, or paste from clipboard — they will upload automatically.',
     'Справка': 'Help',
@@ -185,6 +336,13 @@ const PHRASE_TRANSLATIONS = {
     'Треть 3': 'Third 3',
     'Поле 16:9': '16:9 stage',
     'Поле 1280×720. Перетаскивайте и масштабируйте изображения, пропорции сохраняются.': '1280×720 stage. Drag and scale images while aspect ratio is preserved.',
+    'Поворот': 'Rotation',
+    'Повернуть на 90° против часовой стрелки': 'Rotate 90° counterclockwise',
+    'Повернуть на 90° по часовой стрелке': 'Rotate 90° clockwise',
+    'Целиком': 'Full image',
+    'Перемещайте рамку и тяните за углы. Колесо меняет масштаб.': 'Drag the frame or its corners. Scroll to zoom.',
+    '— поворот на 90° в обе стороны и кадрирование исходника.': '— rotate the original 90° in either direction and crop it.',
+    'Выбрать изображение': 'Select image',
     'Пропорции кадрирования': 'Crop ratio',
     'Перетаскивайте рамку и её углы. Выберите пропорции:': 'Drag the frame and its corners. Choose ratio:',
     'Результат': 'Result',
@@ -354,7 +512,11 @@ const PHRASE_TRANSLATIONS = {
     '— вертикальные карточки с позиционированием и масштабом под шаблон.': '— vertical cards with positioning and scaling for template.',
     '— тонкая настройка цвета, света, деталей и эффектов с сохранением результата как нового файла.': '— fine adjustments of color, light, details, and effects, saving as a new file.',
     'Trim с несколькими сегментами, Crop, Rotate, Flip, Speed, Mute и Reset.': 'Trim with multiple segments, Crop, Rotate, Flip, Speed, Mute, and Reset.',
-    'Overlay Upload: загрузка PNG/WebP/JPEG шаблона поверх видео.': 'Overlay Upload: add PNG/WebP/JPEG template over video.',
+    'Чтобы склеить несколько видео, добавьте их кнопкой «+» в конце таймлайна.': 'Merge multiple originals into one result: add clips with the \'+\' button at the end of timeline.',
+    'Для каждого клипа можно выбрать отрезки и сдвинуть изображение по вертикали.': 'Each clip can have its own segments and vertical offset in preview.',
+    'Vidcov и Episod (10/20/30 МБ) запоминают положение по вертикали отдельно.': 'Vertical position is stored separately for Vidcov and Episod modes (10/20/30 MB).',
+    'Одиночные фото AVIF, HEIC и HEIF сохраняются в JPEG.': 'Single AVIF, HEIC and HEIF photos are saved as JPEG.',
+    'Шаблоны для видео поддерживают PNG, WebP, JPEG, AVIF, HEIC и HEIF.': 'Video overlays support PNG, WebP, JPEG, AVIF, HEIC and HEIF.',
     'Vidcov режим и быстрый выбор лимита размера (Episod 10/20/30 MB).': 'Vidcov mode and quick size limit selection (Episod 10/20/30 MB).',
     'Статусы обработки показывают очередь, прогресс и оставшееся время.': 'Processing statuses show queue, progress, and remaining time.',
     'Старые записи и файлы очищаются автоматически по времени хранения.': 'Old records and files are auto-cleaned by retention period.',
@@ -363,6 +525,115 @@ const PHRASE_TRANSLATIONS = {
     'Обновить': 'Refresh',
   },
   'es-ES': {
+    'Видеоредактор': 'Editor de vídeo',
+    'Обрезка': 'Cortar',
+    'Кадр': 'Encuadre',
+    'Отражение': 'Voltear',
+    'Скорость': 'Velocidad',
+    'Загрузить шаблон': 'Subir plantilla',
+    'Переименовать': 'Renombrar',
+    'Переименовать шаблон': 'Renombrar plantilla',
+    'Удалить шаблон': 'Eliminar plantilla',
+    'Шаблон': 'Plantilla',
+    'Без шаблона': 'Sin plantilla',
+    'Добавить в монтаж': 'Añadir al montaje',
+    'Исходник': 'Original de vídeo',
+    'К монтажу': 'Volver al montaje',
+    'Масштаб': 'Ampliación',
+    'По центру': 'Centrar',
+    'Выбрать видео': 'Elegir vídeo',
+    'Расширить шкалу': 'Ampliar',
+    'Сжать шкалу': 'Reducir',
+    'Клипы на таймлайне': 'Clips del montaje',
+    'Колесо меняет масштаб, Shift с колесом сдвигает шкалу': 'Rueda para ampliar, Mayús + rueda para desplazar',
+    'Добавить клип в конец': 'Añadir vídeo al final',
+    'Обзор таймлайна': 'Vista de la línea de tiempo',
+    'Разрезать здесь': 'Dividir aquí',
+    'Разрезать по курсору без потери кадров': 'Dividir en el cursor sin perder fotogramas',
+    'Вернуть свободный участок': 'Recuperar un intervalo libre',
+    '+ Интервал': '+ Intervalo',
+    'Убрать выбранный отрезок': 'Quitar el segmento seleccionado',
+    '− Отрезок': 'Quitar tramo',
+    'Вся шкала': 'Ver todo',
+    'Позиция в монтаже': 'Posición del montaje',
+    'Воспроизвести весь монтаж с начала': 'Reproducir el montaje desde el inicio',
+    '▶ Монтаж': '▶ Montaje',
+    'Воспроизведение или пауза': 'Reproducir o pausar',
+    'Звуковая дорожка клипа': 'Pista de audio del clip',
+    'Звук всего монтажа': 'Audio del montaje completo',
+    'Лимит размера Episod': 'Tamaño máximo de Episod',
+    'до 10 МиБ': 'Hasta 10 MiB',
+    'до 20 МиБ': 'Hasta 20 MiB',
+    'до 30 МиБ': 'Hasta 30 MiB',
+    'Исходники': 'Originales',
+    'Результаты': 'Resultados',
+    'Загрузить': 'Subir',
+    'Сбросить клип': 'Restablecer clip',
+    'Сбросить монтаж': 'Restablecer montaje',
+    'Отменить задачу': 'Cancelar tarea',
+    'Расчёт параметров…': 'Calculando el resultado…',
+    'Выберите исходник или загрузите видео': 'Elige un original o sube un vídeo',
+    'кадр/с': 'fps',
+    'МиБ': 'MiB',
+    'КиБ': 'KiB',
+    'Нужно не менее': 'Mínimo',
+    'Параметры будут проверены перед экспортом': 'Los ajustes se comprobarán antes de exportar',
+    'клип': 'clip',
+    'клипа': 'clips',
+    'клипов': 'clips',
+    'Монтаж пуст': 'Montaje vacío',
+    'Клип': 'Clip',
+    'Монтаж': 'Montaje',
+    'Экономный режим': 'Modo de bajo consumo',
+    'Вне монтажа': 'Vista de biblioteca',
+    'Слишком узкая рамка': 'El encuadre es demasiado estrecho',
+    'Правки всех клипов и настройки монтажа сброшены': 'Se restablecieron todos los clips y los ajustes de salida',
+    'Правки клипа сброшены': 'Ajustes del clip restablecidos',
+    'Не удалось прослушать дорожку': 'No se pudo escuchar esta pista',
+    'Не удалось воспроизвести видео': 'No se pudo reproducir el vídeo',
+    'Клип без звука': 'Clip sin sonido',
+    'Дорожка': 'Pista',
+    'Правки применяются к выбранному клипу': 'Editando el clip seleccionado',
+    'Только просмотр. Состав монтажа не изменился.': 'Solo vista previa. El montaje no ha cambiado.',
+    'Клип добавлен в монтаж': 'Clip añadido al montaje',
+    'Сначала загрузите видео': 'Primero sube un vídeo',
+    'Убрать из монтажа': 'Quitar del montaje',
+    'Удалить видео безвозвратно?': '¿Eliminar el vídeo para siempre?',
+    'Видео удалено': 'Vídeo eliminado',
+    'Загрузок пока нет': 'Aún no hay vídeos',
+    'Результатов пока нет': 'Aún no hay resultados',
+    'Скачать MP4': 'Descargar MP4',
+    'Удалить видео': 'Eliminar vídeo',
+    'Связь прервалась. Повторяем запрос…': 'Se perdió la conexión. Reintentando…',
+    'В очереди': 'En cola',
+    'Готово. Обновите список файлов.': 'Listo. Actualiza la lista de archivos.',
+    'Загружено в библиотеку. Монтаж не изменился.': 'Añadido a la biblioteca. El montaje no ha cambiado.',
+    'Видео загружено': 'Vídeo subido',
+    'Готово. Видео в списке результатов.': 'Listo. Encontrarás el vídeo en Resultados.',
+    'Задача отменена': 'Tarea cancelada',
+    'Срок задания истёк': 'La tarea ha caducado',
+    'Файл слишком большой': 'El archivo es demasiado grande',
+    'Слишком много запросов. Повторите позже.': 'Demasiadas solicitudes. Inténtalo más tarde.',
+    'Не получен номер задания': 'Falta el identificador de tarea',
+    'Проверяем статус задания…': 'Consultando el estado de la tarea…',
+    'Не удалось отменить задачу. Повторите попытку.': 'No se pudo cancelar. Vuelve a intentarlo.',
+    'Отправка…': 'Enviando…',
+    'Готово': 'Listo',
+    'Загружаем шаблон…': 'Subiendo plantilla…',
+    'Шаблон загружен': 'Plantilla subida',
+    'Ошибка изменения шаблона': 'No se pudo actualizar la plantilla',
+    'Название шаблона': 'Nombre de la plantilla',
+    'Переименовываем шаблон…': 'Renombrando plantilla…',
+    'Шаблон переименован': 'Plantilla renombrada',
+    'Удалить шаблон?': '¿Eliminar la plantilla?',
+    'Удаляем шаблон…': 'Eliminando plantilla…',
+    'Шаблон удалён': 'Plantilla eliminada',
+    'Первый исходник создаёт монтаж. Следующие клипы добавляйте кнопкой «+» на таймлайне.': 'El primer original inicia el montaje. Usa + en la línea de tiempo para añadir más clips.',
+    'Выберите точку и нажмите «Разрезать здесь». Перетащите границы или уберите ненужный отрезок.': 'Elige un punto y pulsa Dividir aquí. Arrastra los bordes o quita un segmento.',
+    'В окне «Кадр» выберите формат всего монтажа. Положение, масштаб, поворот, отражение, скорость и дорожка настраиваются для каждого клипа.': 'Elige el formato en Encuadre. Cada clip conserva posición, ampliación, giro, reflejo, velocidad y pista de audio.',
+    '«Монтаж» воспроизводит все выбранные отрезки подряд. «Исходник» показывает файл без правок.': 'Montaje reproduce los segmentos seleccionados en orden. Original de vídeo muestra el vídeo sin editar.',
+    'Vidcov отключает звук. Для Episod выберите предел 10, 20 или 30 МиБ. Оценка размера появится в заголовке.': 'Vidcov silencia el audio. Elige un límite de 10, 20 o 30 MiB para Episod. El tamaño estimado aparece arriba.',
+    'Закрытие окна не отменяет задачу. Откройте редактор снова, чтобы увидеть результат или отменить обработку.': 'Cerrar el editor no cancela la tarea. Ábrelo de nuevo para ver el resultado o cancelar.',
     'Загрузить изображение': 'Subir imagen',
     'Нажмите на дискету, перетащите файлы или вставьте из буфера обмена — и они загрузятся.': 'Haz clic en el icono de disco, arrastra archivos o pega desde el portapapeles: se cargarán automáticamente.',
     'Справка': 'Ayuda',
@@ -412,6 +683,13 @@ const PHRASE_TRANSLATIONS = {
     'Треть 3': 'Tercio 3',
     'Поле 16:9': 'Área 16:9',
     'Поле 1280×720. Перетаскивайте и масштабируйте изображения, пропорции сохраняются.': 'Área 1280×720. Arrastra y escala las imágenes manteniendo la proporción.',
+    'Поворот': 'Rotación',
+    'Повернуть на 90° против часовой стрелки': 'Girar 90° en sentido antihorario',
+    'Повернуть на 90° по часовой стрелке': 'Girar 90° en sentido horario',
+    'Целиком': 'Imagen completa',
+    'Перемещайте рамку и тяните за углы. Колесо меняет масштаб.': 'Arrastra el marco o las esquinas. Usa la rueda para ajustar el zoom.',
+    '— поворот на 90° в обе стороны и кадрирование исходника.': '— gira el original 90° en ambos sentidos y recórtalo.',
+    'Выбрать изображение': 'Seleccionar imagen',
     'Пропорции кадрирования': 'Relación de recorte',
     'Перетаскивайте рамку и её углы. Выберите пропорции:': 'Arrastra el marco y sus esquinas. Elige la proporción:',
     'Выбор языка': 'Selector de idioma',
@@ -581,7 +859,11 @@ const PHRASE_TRANSLATIONS = {
     '— вертикальные карточки с позиционированием и масштабом под шаблон.': '— tarjetas verticales con posicionamiento y escala según plantilla.',
     '— тонкая настройка цвета, света, деталей и эффектов с сохранением результата как нового файла.': '— ajuste fino de color, luz, detalle y efectos guardando el resultado como archivo nuevo.',
     'Trim с несколькими сегментами, Crop, Rotate, Flip, Speed, Mute и Reset.': 'Trim con múltiples segmentos, Crop, Rotate, Flip, Speed, Mute y Reset.',
-    'Overlay Upload: загрузка PNG/WebP/JPEG шаблона поверх видео.': 'Overlay Upload: carga una plantilla PNG/WebP/JPEG sobre el vídeo.',
+    'Чтобы склеить несколько видео, добавьте их кнопкой «+» в конце таймлайна.': 'Para unir varios vídeos, añade los clips con el botón «+» al final de la línea de tiempo.',
+    'Для каждого клипа можно выбрать отрезки и сдвинуть изображение по вертикали.': 'Puedes elegir los segmentos y ajustar la posición vertical de cada clip en la vista previa.',
+    'Vidcov и Episod (10/20/30 МБ) запоминают положение по вертикали отдельно.': 'La posición vertical se guarda por separado para Vidcov y Episod (10/20/30 MB).',
+    'Одиночные фото AVIF, HEIC и HEIF сохраняются в JPEG.': 'Las fotos individuales AVIF, HEIC y HEIF se guardan en JPEG.',
+    'Шаблоны для видео поддерживают PNG, WebP, JPEG, AVIF, HEIC и HEIF.': 'Las plantillas de vídeo admiten PNG, WebP, JPEG, AVIF, HEIC y HEIF.',
     'Vidcov режим и быстрый выбор лимита размера (Episod 10/20/30 MB).': 'Modo Vidcov y selección rápida de límite de tamaño (Episod 10/20/30 MB).',
     'Статусы обработки показывают очередь, прогресс и оставшееся время.': 'Los estados de procesamiento muestran cola, progreso y tiempo restante.',
     'Старые записи и файлы очищаются автоматически по времени хранения.': 'Los registros y archivos antiguos se limpian automáticamente por retención.',
@@ -985,6 +1267,7 @@ function deactivateDialog(modal) {
   const returnTarget = jmakaDialogState.returnFocus.get(modal);
   jmakaDialogState.returnFocus.delete(modal);
   window.requestAnimationFrame(() => {
+    if (jmakaDialogState.activeModal) return;
     if (returnTarget && returnTarget.isConnected && typeof returnTarget.focus === 'function') {
       returnTarget.focus({ preventScroll: true });
     }
@@ -1267,6 +1550,9 @@ const cropStage = document.getElementById('cropStage');
 const cropImg = document.getElementById('cropImg');
 const cropRectEl = document.getElementById('cropRect');
 const cropApplyBtn = document.getElementById('cropApply');
+const cropRotateLeft = document.getElementById('cropRotateLeft');
+const cropRotateRight = document.getElementById('cropRotateRight');
+const cropFullBtn = document.getElementById('cropFull');
 const cropCancelBtn = document.getElementById('cropCancel');
 const cropCloseBtn = document.getElementById('cropClose');
 const cropSourceLabel = document.getElementById('cropSourceLabel');
@@ -1384,14 +1670,77 @@ const imageEditSliderRows = imageEditModal ? imageEditModal.querySelectorAll('.s
 const imageEditPanelHeaders = imageEditModal ? imageEditModal.querySelectorAll('.edit-panel-header') : [];
 
 
+// Одна операция принадлежит одному указателю, в том числе при выходе за границы окна.
+function wireImageDrag(element, state, start, move) {
+  function end(e) {
+    const action = state.action;
+    if (action?.element !== element || (e.pointerId != null && e.pointerId !== action.pointerId)) return;
+    state.action = null;
+    if (element.hasPointerCapture(action.pointerId)) element.releasePointerCapture(action.pointerId);
+  }
+
+  element.addEventListener('pointerdown', e => {
+    if (!state.open || state.busy || !e.isPrimary || e.button !== 0 || state.action) return;
+    const action = start(e);
+    if (!action) return;
+    element.setPointerCapture(e.pointerId);
+    state.action = { ...action, element, pointerId: e.pointerId };
+    e.preventDefault();
+  });
+  element.addEventListener('pointermove', e => {
+    if (state.action?.element !== element || state.action.pointerId !== e.pointerId) return;
+    if (!(e.buttons & 1) || !state.open || state.busy) return end(e);
+    move(e, state.action);
+  });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    element.addEventListener(event, end);
+  }
+  window.addEventListener('blur', end);
+}
+
+// Повторное открытие того же инструмента не должно принимать ответ из прошлого окна.
+async function saveComposition(state, apply, status, endpoint, payload, working, success, failure, close) {
+  if (!state.open || apply.disabled || state.busy) return;
+  const pending = state.busy = new AbortController();
+  state.action = null;
+  apply.disabled = true;
+  status.textContent = t(working);
+  try {
+    const response = await fetch(toAbsoluteUrl(endpoint), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: pending.signal
+    });
+    if (!response.ok) throw new Error(await response.text());
+    showResult(await response.json());
+    await loadComposites();
+    if (pending.signal.aborted) return;
+    hint.textContent = t(success);
+    close();
+  } catch (error) {
+    if (pending.signal.aborted) return;
+    status.textContent = t(failure);
+    showResult(String(error));
+  } finally {
+    if (state.busy === pending) {
+      state.busy = null;
+      apply.disabled = false;
+    }
+  }
+}
+
 function syncCropAspectButtons() {
   if (!cropAspectBtns || cropAspectBtns.length === 0) return;
   for (const b of cropAspectBtns) {
     const aw = Number(b.dataset.aw);
     const ah = Number(b.dataset.ah);
     const label = (aw > 0 && ah > 0) ? `${aw}:${ah}` : '';
-    b.classList.toggle('is-active', label === (cropState && cropState.aspectLabel));
+    const active = label === cropState.aspectLabel;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
   }
+  cropFullBtn?.setAttribute('aria-pressed', String(cropState.aspectLabel === 'full'));
 }
 
 function setCropAspect(aw, ah) {
@@ -1408,7 +1757,6 @@ function setCropAspect(aw, ah) {
 
 const TARGET_WIDTHS = [1280, 1920, 2440];
 
-let selectedFile = null;
 let lastUpload = null; // { storedName, originalRelativePath, previewRelativePath, imageWidth, imageHeight }
 
 // storedName -> { tr, cells: Map(width->td), created: Set(width) }

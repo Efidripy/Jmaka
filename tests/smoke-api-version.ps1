@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $projectDir = Join-Path $repoRoot "src/Jmaka.Api"
 $appDll = Join-Path $projectDir "bin/Release/net10.0/Jmaka.Api.dll"
-$smokeRoot = Join-Path $repoRoot ".tmp\smoke-api-version"
+$smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("jmaka-smoke-" + [Guid]::NewGuid().ToString("N"))
 $stdoutPath = Join-Path $smokeRoot "app.stdout.log"
 $stderrPath = Join-Path $smokeRoot "app.stderr.log"
 
@@ -26,8 +26,9 @@ $psi.Arguments = "`"$appDll`" --urls http://127.0.0.1:$port"
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
-$psi.Environment["ASPNETCORE_ENVIRONMENT"] = "Development"
-$psi.Environment["JMAKA_STORAGE_ROOT"] = $smokeRoot
+$psi.EnvironmentVariables["ASPNETCORE_ENVIRONMENT"] = "Development"
+$psi.EnvironmentVariables["JMAKA_STORAGE_ROOT"] = $smokeRoot
+$psi.EnvironmentVariables["JMAKA_BASE_PATH"] = "/"
 
 $process = [System.Diagnostics.Process]::new()
 $process.StartInfo = $psi
@@ -59,8 +60,10 @@ try {
         throw "Timed out waiting for $versionUri"
     }
 
-    if ([string]::IsNullOrWhiteSpace($response.version)) {
-        throw "Smoke endpoint responded without a version payload."
+    $project = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectDir "Jmaka.Api.csproj"))
+    $expectedVersion = $project.Project.PropertyGroup.Version
+    if ([string]::IsNullOrWhiteSpace($expectedVersion) -or $response.version -cne $expectedVersion) {
+        throw "Expected /api/version to report '$expectedVersion', got '$($response.version)'."
     }
 
     Write-Host "Smoke PASS: /api/version -> $($response.version)"

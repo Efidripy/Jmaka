@@ -1,5 +1,6 @@
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Jpeg;
+using SixLabors.ImageSharp.Formats.Tiff;
 using SixLabors.ImageSharp.Metadata.Profiles.Icc;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
@@ -15,7 +16,7 @@ namespace Jmaka.Api.Services;
 /// 
 /// What this means:
 /// - We can embed sRGB ICC profiles in output JPEGs
-/// - We can detect non-sRGB input profiles and log warnings
+/// - We report the presence of input profiles without parsing their entries
 /// - We CANNOT accurately convert colors from AdobeRGB/ProPhoto/DisplayP3 to sRGB
 /// 
 /// For true ICC color conversion, ImageMagick would be required.
@@ -24,17 +25,13 @@ namespace Jmaka.Api.Services;
 /// 2. Proper order of operations (orientation -> adjustments -> normalization)
 /// 3. Proper alpha handling (flatten to white)
 /// 4. Proper metadata stripping (keep ICC only)
-/// 5. Logging to detect problematic inputs
+/// 5. Logging of input metadata presence
 /// </summary>
 public class ImagePipelineService
 {
     public const int CanonicalJpegQuality = 92;
 
     private readonly ILogger<ImagePipelineService> _logger;
-
-    // sRGB ICC profiles are typically small with fewer entries than wide-gamut profiles.
-    // Standard sRGB profiles usually have < 20 entries, while AdobeRGB/ProPhoto may have 50+.
-    private const int MaxSrgbProfileEntries = 50;
 
     private static readonly byte[] SrgbIccProfileBytes = Convert.FromBase64String(
         "AAACTGxjbXMEQAAAbW50clJHQiBYWVogB+oAAgAJAAoAJwA4YWNzcEFQUEwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1sY21zAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALZGVzYwAAAQgAAAA2Y3BydAAAAUAAAABMd3RwdAAAAYwAAAAUY2hhZAAAAaAAAAAsclhZWgAAAcwAAAAUYlhZWgAAAeAAAAAUZ1hZWgAAAfQAAAAUclRSQwAAAggAAAAgZ1RSQwAAAggAAAAgYlRSQwAAAggAAAAgY2hybQAAAigAAAAkbWx1YwAAAAAAAAABAAAADGVuVVMAAAAaAAAAHABzAFIARwBCACAAYgB1AGkAbAB0AC0AaQBuAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAADAAAAAcAE4AbwAgAGMAbwBwAHkAcgBpAGcAaAB0ACwAIAB1AHMAZQAgAGYAcgBlAGUAbAB5WFlaIAAAAAAAAPbWAAEAAAAA0y1zZjMyAAAAAAABDEIAAAXe///zJQAAB5MAAP2Q///7of///aIAAAPcAADAblhZWiAAAAAAAABvoAAAOPUAAAOQWFlaIAAAAAAAACSfAAAPhAAAtsNYWVogAAAAAAAAYpcAALeHAAAY2XBhcmEAAAAAAAMAAAACZmYAAPKnAAANWQAAE9AAAApbY2hybQAAAAAAAwAAAACj1wAAVHsAAEzNAACZmgAAJmYAAA9c");
@@ -50,68 +47,55 @@ public class ImagePipelineService
         _logger = logger;
     }
 
-    public async Task ConvertToJpegSrgbAsync(string inputPath, string outputPath, CancellationToken ct)
+    public async Task<Size> ConvertToJpegSrgbAsync(string inputPath, string outputPath, CancellationToken ct)
     {
-        await using var input = File.OpenRead(inputPath);
-        var image = await Image.LoadAsync(input, ct);
+        using var image = (await ReadUploadAsync(inputPath, ImageValidationLimits.Default, true, ct)).Pixels!;
         using var normalized = NormalizeToSrgb(image, inputPath);
         await SaveNormalizedJpegAtomicAsync(normalized, outputPath, ct);
+        return normalized.Size;
     }
 
-    /// <summary>
-    /// Reads image headers without decoding pixel buffers and rejects images outside the configured limits.
-    /// Call this before <see cref="Image.LoadAsync(string, CancellationToken)"/> for untrusted input.
-    /// </summary>
+    /// <summary>Reads dimensions and frame count without decoding pixel buffers.</summary>
     public async Task<ImageIdentification> IdentifyAndValidateAsync(
-        string inputPath,
-        ImageValidationLimits limits,
-        CancellationToken ct)
+        string inputPath, ImageValidationLimits limits, CancellationToken ct) =>
+        (await ReadUploadAsync(inputPath, limits, false, ct)).Info;
+
+    internal async Task PrepareOverlayAsync(string tempPath, string extension, CancellationToken ct)
+    {
+        var convert = HeifImageDecoder.IsExtension(extension);
+        using var image = (await ReadUploadAsync(tempPath, ImageValidationLimits.Default, convert, ct, extension)).Pixels;
+        // FFmpeg and browsers need a common format that keeps the overlay's alpha channel.
+        if (image is not null) await image.SaveAsPngAsync(tempPath, ct);
+    }
+
+    private static async Task<(ImageIdentification Info, Image? Pixels)> ReadUploadAsync(
+        string inputPath, ImageValidationLimits limits, bool decode, CancellationToken ct, string? expectedExtension = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
         ArgumentNullException.ThrowIfNull(limits);
         limits.Validate();
+        ct.ThrowIfCancellationRequested();
 
-        var info = await Image.IdentifyAsync(inputPath, ct)
-            ?? throw new InvalidDataException("File is not a supported image.");
-
-        return ValidateImageInfo(info, limits);
-    }
-
-    /// <summary>
-    /// Validates already identified image metadata without allocating pixel buffers.
-    /// </summary>
-    private static ImageIdentification ValidateImageInfo(SixLabors.ImageSharp.ImageInfo info, ImageValidationLimits limits)
-    {
-        ArgumentNullException.ThrowIfNull(info);
-        ArgumentNullException.ThrowIfNull(limits);
-        limits.Validate();
-
-        if (info.Width <= 0 || info.Height <= 0)
+        await using var input = File.OpenRead(inputPath);
+        if (HeifImageDecoder.Detect(input) is { } heif)
         {
-            throw new InvalidDataException("Image dimensions must be positive.");
+            if (expectedExtension is not (null or ".heif" or ".hif") && expectedExtension != heif)
+                throw new InvalidDataException("Overlay format does not match extension.");
+            return HeifImageDecoder.Read(input, limits, decode, ct);
         }
 
-        if (info.Width > limits.MaxWidth || info.Height > limits.MaxHeight)
-        {
-            throw new InvalidDataException(
-                $"Image dimensions {info.Width}x{info.Height} exceed the limit {limits.MaxWidth}x{limits.MaxHeight}.");
-        }
+        // Even Identify can invoke the TIFF decoder. Check the signature before reading metadata.
+        var format = await Image.DetectFormatAsync(input, ct);
+        if (format is TiffFormat)
+            throw new InvalidDataException("TIFF uploads are disabled on this ImageSharp version.");
+        if (expectedExtension is not null && !format.FileExtensions.Contains(expectedExtension[1..], StringComparer.OrdinalIgnoreCase))
+            throw new InvalidDataException("Overlay format does not match extension.");
 
-        var frameCount = Math.Max(1, info.FrameMetadataCollection.Count);
-        if (frameCount > limits.MaxFrames)
-        {
-            throw new InvalidDataException(
-                $"Image frame count {frameCount} exceeds the limit {limits.MaxFrames}.");
-        }
-
-        var pixelCount = checked((long)info.Width * info.Height * frameCount);
-        if (pixelCount > limits.MaxPixels)
-        {
-            throw new InvalidDataException(
-                $"Image decoded pixel count {pixelCount} exceeds the limit {limits.MaxPixels}.");
-        }
-
-        return new ImageIdentification(info.Width, info.Height, pixelCount, frameCount);
+        input.Position = 0;
+        var info = await Image.IdentifyAsync(input, ct);
+        var validated = limits.Check(info.Width, info.Height, Math.Max(1, info.FrameMetadataCollection.Count));
+        input.Position = 0;
+        return (validated, decode ? await Image.LoadAsync(input, ct) : null);
     }
 
     public async Task<Image> LoadImageAsync(string inputPath, CancellationToken ct)
@@ -127,59 +111,26 @@ public class ImagePipelineService
     /// Order of operations:
     /// 1. Apply orientation correction (AutoOrient)
     /// 2. Flatten alpha channel to white (JPEG doesn't support transparency)
-    /// 3. Check for existing ICC profile and log warnings
+    /// 3. Record ICC presence without interpreting untrusted profile entries
     /// 4. Strip all metadata (EXIF, IPTC, XMP)
     /// 5. Embed sRGB ICC profile
     /// </summary>
     public Image NormalizeToSrgb(Image image, string? sourcePath = null)
     {
         var hasAlpha = image.PixelType.AlphaRepresentation != PixelAlphaRepresentation.None;
-        var existingIccProfile = image.Metadata.IccProfile;
         var existingColorSpace = image.Metadata.GetFormatMetadata(JpegFormat.Instance)?.ColorType;
 
-        // Log input state for diagnostics
+        // Accessing IccProfile.Entries would parse untrusted CLUTs just for logging (GHSA-gwg2-r3hj-4w44).
         _logger.LogInformation(
-            "NormalizeToSrgb: source={Source}, format={Format}, size={Width}x{Height}, hasAlpha={HasAlpha}, hasIcc={HasIcc}, iccSize={IccSize}, colorSpace={ColorSpace}",
+            "NormalizeToSrgb: source={Source}, format={Format}, size={Width}x{Height}, hasAlpha={HasAlpha}, hasIcc={HasIcc}, colorSpace={ColorSpace}",
             sourcePath ?? "memory",
             image.Metadata.DecodedImageFormat?.Name ?? "unknown",
             image.Width,
             image.Height,
             hasAlpha,
-            existingIccProfile != null,
-            existingIccProfile?.Entries.Length ?? 0,
+            image.Metadata.IccProfile != null,
             existingColorSpace?.ToString() ?? "unknown"
         );
-
-        // WARNING: ImageSharp does not support ICC color profile conversion.
-        // We can only embed the sRGB profile, but cannot transform pixel colors.
-        // For proper color management, a library with ICC support (like ImageMagick) would be needed.
-        if (existingIccProfile != null && existingIccProfile.Entries.Length > 0)
-        {
-            var profileInfo = TryGetIccDescription(existingIccProfile, _logger);
-
-            // Check if it's already sRGB by checking the data color space and profile size
-            // sRGB profiles are typically small (< MaxSrgbProfileEntries) and use RGB color space
-            var colorSpace = existingIccProfile.Header.DataColorSpace;
-            var isSrgb = colorSpace.ToString().Contains("RGB", StringComparison.OrdinalIgnoreCase) &&
-                         (profileInfo?.Contains("sRGB", StringComparison.OrdinalIgnoreCase) == true ||
-                          existingIccProfile.Entries.Length < MaxSrgbProfileEntries);
-
-            if (!isSrgb)
-            {
-                _logger.LogWarning(
-                    "NormalizeToSrgb: Input has non-sRGB ICC profile (colorSpace: {ColorSpace}, entries: {EntryCount}, info: {Info}). " +
-                    "ImageSharp cannot perform ICC color conversion. Pixel colors will not be transformed. " +
-                    "For accurate color conversion, consider preprocessing with ImageMagick.",
-                    colorSpace.ToString(),
-                    existingIccProfile.Entries.Length,
-                    profileInfo ?? "unknown"
-                );
-            }
-            else
-            {
-                _logger.LogDebug("NormalizeToSrgb: Input already has sRGB profile");
-            }
-        }
 
         // Step 1: Apply orientation correction (must be done before any other transformations)
         image.Mutate(ctx => ctx.AutoOrient());
@@ -205,23 +156,6 @@ public class ImagePipelineService
         _logger.LogDebug("NormalizeToSrgb: Completed - embedded sRGB ICC profile");
 
         return image;
-    }
-
-    private static string? TryGetIccDescription(IccProfile profile, ILogger logger)
-    {
-        try
-        {
-            // Try to get basic info from the profile header
-            var colorSpace = profile.Header.DataColorSpace.ToString();
-            var cmmType = profile.Header.CmmType ?? "unknown";
-            return $"{colorSpace}/{cmmType}";
-        }
-        catch (Exception ex)
-        {
-            // Log the exception for diagnostics
-            logger.LogDebug(ex, "Failed to extract ICC profile info");
-            return null;
-        }
     }
 
     public void ApplyAdjustments(Image image, ImageEditParams request)
@@ -461,6 +395,19 @@ public sealed record ImageValidationLimits(
         MaxPixels: 100_000_000,
         MaxFrames: 1);
 
+    internal ImageIdentification Check(int width, int height, int frames)
+    {
+        if (width <= 0 || height <= 0 || width > MaxWidth || height > MaxHeight)
+            throw new InvalidDataException($"Image dimensions {width}x{height} are outside the allowed limits.");
+        if (frames < 1 || frames > MaxFrames)
+            throw new InvalidDataException($"Image frame count {frames} is outside the allowed limits.");
+
+        var pixels = checked((long)width * height * frames);
+        if (pixels > MaxPixels)
+            throw new InvalidDataException($"Image decoded pixel count {pixels} exceeds the limit {MaxPixels}.");
+        return new ImageIdentification(width, height, pixels, frames);
+    }
+
     internal void Validate()
     {
         if (MaxWidth <= 0)
@@ -500,6 +447,23 @@ public record ImageEditParams(
     ImageEditSceneParams? Scene
 )
 {
+    public bool HasValidSliderValues()
+    {
+        static bool InRange(params ReadOnlySpan<float> values)
+        {
+            foreach (var value in values)
+                if (value is not (>= -100 and <= 100)) return false;
+            return true;
+        }
+
+        return (Color is null || (Color.Hue is >= -180 and <= 180 &&
+                InRange(Color.Vibrance, Color.Saturation, Color.Temperature, Color.Tint)))
+            && (Light is null || InRange(Light.Brightness, Light.Exposure, Light.Contrast, Light.Black,
+                Light.White, Light.Highlights, Light.Shadows))
+            && (Details is null || InRange(Details.Sharpen, Details.Clarity, Details.Smooth, Details.Blur, Details.Grain))
+            && (Scene is null || InRange(Scene.Vignette, Scene.Glamour, Scene.Bloom, Scene.Dehaze));
+    }
+
     public static ImageEditParams Default => new(
         ImageId: null,
         Preset: "None",

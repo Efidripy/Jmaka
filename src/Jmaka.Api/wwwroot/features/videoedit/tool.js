@@ -1,13 +1,9 @@
 (() => {
-  console.info('VideoEdit v0.5.3 loaded');
-  
   const videoEditModal = document.getElementById('videoEditModal');
   if (!videoEditModal) return;
 
   const videoEditToolBtn = document.getElementById('videoEditToolBtn');
   const videoEditCloseBtn = document.getElementById('videoEditClose');
-  const videoEditCancelBtn = document.getElementById('videoEditCancel');
-  const videoEditHint = document.getElementById('videoEditHint');
   const videoEditPreview = document.getElementById('videoEditPreview');
   const videoUploadInput = document.getElementById('videoUploadInput');
   const videoUploadBtn = document.getElementById('videoUploadBtn');
@@ -51,10 +47,8 @@
   const videoFlipH = document.getElementById('videoFlipH');
   const videoFlipV = document.getElementById('videoFlipV');
   const videoFlipReset = document.getElementById('videoFlipReset');
-  const videoTargetSize = document.getElementById('videoTargetSize');
   const videoCropOverlay = document.getElementById('videoCropOverlay');
   const videoCropRect = document.getElementById('videoCropRect');
-  const videoProcessingOverlay = document.getElementById('videoProcessingOverlay');
   const videoAddSegment = document.getElementById('videoAddSegment');
   const videoRemoveSegment = document.getElementById('videoRemoveSegment');
   const videoSegmentsInfo = document.getElementById('videoSegmentsInfo');
@@ -65,29 +59,168 @@
   const sizeLimitButtons = Array.from(videoEditModal.querySelectorAll('[data-size-limit]'));
   const cropRatioButtons = Array.from(videoEditModal.querySelectorAll('[data-crop-ratio]'));
 
-  const timelinePreviewState = {
-    dirty: true,
-    sourceToken: '',
-    frameCount: 0,
-    baseToken: '',
-    windowStart: 0,
-    windowEnd: 0,
-    renderNonce: 0,
-    renderTimerId: 0,
-    cachedCanvas: null
-  };
-  let modalPollingController = null;
+  const timelinePreviewState = { dirty: true, sourceToken: '', renderTimerId: 0, cleanup: null };
 
-  function createModalPollingSignal() {
-    if (!modalPollingController || modalPollingController.signal.aborted) {
-      modalPollingController = new AbortController();
+  const byId = id => document.getElementById(id);
+  const videoSplitSegment = byId('videoSplitSegment');
+  const videoCropZoom = byId('videoCropZoom');
+  const videoAudioTrack = byId('videoAudioTrack');
+  const videoPlan = byId('videoPlan');
+  const videoPlayMontage = byId('videoPlayMontage');
+  const videoMontageScrub = byId('videoMontageScrub');
+  const videoCancelJob = byId('videoCancelJob');
+  const videoResetClip = byId('videoResetClip');
+  const videoShowSource = byId('videoShowSource');
+  const videoAddPreview = byId('videoAddPreview');
+  const videoReturnToEdit = byId('videoReturnToEdit');
+  const videoEmptyUpload = byId('videoEmptyUpload');
+  const toolButtons = Array.from(videoEditModal.querySelectorAll('[data-tool]'));
+  const toolPanels = Array.from(videoEditModal.querySelectorAll('[data-tool-panel]'));
+  const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+  const vt = (key, fallback = key) => {
+    const value = window.JMAKA_I18N.t(key);
+    return value !== key ? value : fallback;
+  };
+  const minSegment = 0.1;
+  const maxSegments = 20;
+  const defaultFrame = () => ({ offsetX: 0.5, offsetY: 0.5, zoom: 1 });
+  const createClip = duration => ({
+    segments: [{ start: 0, end: duration }],
+    active: 0, rotateDeg: 0, flipH: false, flipV: false, speed: 1, audioTrack: 0,
+    episod: defaultFrame(), vidcov: defaultFrame()
+  });
+  const defaults = () => ({
+    tool: 'trim', outputMode: 'episod', targetSizeMb: 10, muteAudio: false,
+    aspect: 16 / 9, overlayTemplateRelativePath: null
+  });
+  // Only edits in this ordered Map belong to the export. Viewing a file never replaces them.
+  const clips = new Map();
+  const state = {
+    ...defaults(),
+    view: 'empty',
+    item: null,
+    duration: 0,
+    timelineZoom: 1,
+    timelineStartSec: 0,
+    get segments() {
+      return timelineDrag?.draft || displayClip()?.segments || [];
+    },
+    get activeSegmentIndex() {
+      return montage?.parts[montage.index].index ?? displayClip()?.active ?? 0;
     }
-    return modalPollingController.signal;
+  };
+  let originals = [];
+  let processed = [];
+  let overlayTemplates = [];
+  let timelineDrag = null;
+  let timelineOverviewDrag = null;
+  let montage = null;
+  let pendingSeek = null;
+  let scrubResume = null;
+  let previewVersion = 0;
+  let historyVersion = 0;
+  let modalPollingController = null;
+  let exportPlan = null;
+  let planKey = '';
+  let planTimer;
+  let planController;
+  let sending = false;
+  let uploadingTemplate = false;
+  const jobKey = `jmaka.video.job:${getBasePath()}`;
+  let pendingJob = readPendingJob();
+  const busy = () => sending || !!pendingJob;
+  const isEditing = () => state.view === 'clip' && !!state.duration;
+  const displayClip = () => ['clip', 'montage'].includes(state.view) ? clips.get(state.item?.storedName) : null;
+  const findOriginalByStoredName = name => originals.find(item => item.storedName === name);
+  const clipDuration = clip => clip.segments.reduce((sum, seg) => sum + (seg.end - seg.start) / clip.speed, 0);
+  const totalDuration = () => Array.from(clips.values()).reduce((sum, clip) => sum + clipDuration(clip), 0);
+
+  function formatTime(seconds) {
+    const tenths = Math.round(Math.max(0, seconds || 0) * 10);
+    const minutes = Math.floor(tenths / 600);
+    const whole = Math.floor(tenths / 10) % 60;
+    return `${String(minutes).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${tenths % 10}`;
   }
 
-  function abortModalPolling() {
-    if (modalPollingController) modalPollingController.abort();
-    modalPollingController = null;
+  function buildRequest() {
+    const sourceClips = Array.from(clips, ([storedName, clip]) => ({
+      storedName,
+      segments: clip.segments.map(seg => ({ startSec: seg.start, endSec: seg.end })),
+      ...clip[state.outputMode],
+      rotateDeg: clip.rotateDeg, flipH: clip.flipH, flipV: clip.flipV, speed: clip.speed,
+      audioTrack: findOriginalByStoredName(storedName)?.audioTrackCount === 0 ? -1 : clip.audioTrack
+    }));
+    const vidcov = state.outputMode === 'vidcov';
+    return {
+      storedName: sourceClips[0].storedName,
+      sourceClips,
+      outputAspectRatio: state.aspect,
+      outputWidth: vidcov ? 720 : 1280,
+      targetSizeMb: vidcov ? 1.5 : state.targetSizeMb,
+      muteAudio: vidcov || state.muteAudio,
+      encodingMode: vidcov ? 'VIDCOV' : 'BALANCED',
+      overlayTemplateRelativePath: state.overlayTemplateRelativePath
+    };
+  }
+
+  function showPlan(plan) {
+    if (state.view === 'result' && state.duration && !busy()) {
+      videoPlan.classList.remove('is-error');
+      videoPlan.textContent = `${videoEditPreview.videoWidth}×${videoEditPreview.videoHeight} · ${formatTime(state.duration)} · ${formatSizeMb(state.item.size)}`;
+      return;
+    }
+    videoPlan.classList.toggle('is-error', !!plan && !plan.canExport);
+    if (!plan) {
+      videoPlan.textContent = clips.size ? vt('Расчёт параметров…') : vt('Выберите исходник или загрузите видео');
+      return;
+    }
+    const size = plan.estimatedSizeMb.toFixed(2);
+    const profile = plan.profile === 'VIDCOV' ? 'Vidcov' :
+      plan.profile === 'BALANCED_LOW_RAM' ? `Episod · ${vt('Экономный режим')}` : 'Episod';
+    videoPlan.textContent = plan.canExport
+      ? `${profile} · ${plan.width}×${plan.height} · ${plan.fps} ${vt('кадр/с')} · ${plan.hasAudio ? 'AAC' : vt('Без звука')} · ≈ ${size} ${vt('МиБ')}`
+      : `${vt(plan.error)} ${plan.error === 'video_size_limit_too_small' ? `${vt('Нужно не менее')} ${(Math.ceil(plan.minimumSizeMb * 10) / 10).toFixed(1)} ${vt('МиБ')}` : ''}`;
+  }
+
+  function schedulePlan() {
+    const key = clips.size ? JSON.stringify(buildRequest()) : '';
+    if (busy() || videoEditModal.hidden || (planKey === key && (exportPlan || planController))) return;
+    planKey = key;
+    window.clearTimeout(planTimer);
+    planController?.abort();
+    exportPlan = null;
+    showPlan(null);
+    if (!key) return;
+    const controller = planController = new AbortController();
+    planTimer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(toAbsoluteUrl('video-plan'), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: key, signal: controller.signal
+        });
+        if (!response.ok) throw new Error();
+        const plan = await response.json();
+        if (controller.signal.aborted) return;
+        exportPlan = plan;
+        showPlan(plan);
+      } catch {
+        if (!controller.signal.aborted) videoPlan.textContent = vt('Параметры будут проверены перед экспортом');
+      } finally {
+        if (planController === controller) {
+          planController = null;
+          renderSaveButton();
+        }
+      }
+    }, 180);
+  }
+
+  function renderSaveButton() {
+    const form = clips.size % 100;
+    const noun = form >= 11 && form <= 14 ? 'клипов' : form % 10 === 1 ? 'клип' : [2, 3, 4].includes(form % 10) ? 'клипа' : 'клипов';
+    const summary = clips.size ? ` · ${clips.size} ${vt(noun)} · ${formatTime(totalDuration())}` : '';
+    videoEditSave.textContent = vt('Сделать') + summary;
+    videoEditSave.disabled = busy() || uploadingTemplate || !clips.size || state.view === 'result' ||
+      !!timelineDrag || exportPlan?.canExport === false || Array.from(clips.values()).some(c => !clipDuration(c));
   }
 
   function waitForPollDelay(ms, signal) {
@@ -110,78 +243,11 @@
     });
   }
 
-  const toolButtons = Array.from(videoEditModal.querySelectorAll('[data-tool]'));
-  const toolPanels = Array.from(videoEditModal.querySelectorAll('[data-tool-panel]'));
-
-  const state = {
-    tool: 'trim',
-    outputMode: 'episod',
-    storedName: null,
-    duration: 0,
-    trim: { start: 0, end: 0 },
-    segments: [{ start: 0, end: 0 }],
-    activeSegmentIndex: 0,
-    crop: { x: 0, y: 0, w: 1, h: 1 },
-    rotateDeg: 0,
-    flipH: false,
-    flipV: false,
-    speed: 1,
-    cropRatio: null,
-    verticalOffsetPx: 0,
-    overlayTemplateRelativePath: null,
-    muteAudio: false,
-    targetSizeMb: 10,
-    selectedSizeLimit: '10mb',
-    timelineZoom: 1,
-    timelineStartSec: 0,
-    timelineClips: [],
-    timelineClipTrims: {},
-    timelineClipSegments: {},
-    timelineClipOffsets: {}
-  };
-
-  let originals = [];
-  let processed = [];
-  let overlayTemplates = [];
-  let timelineDrag = null;
-  let timelineOverviewDrag = null;
-  let verticalDrag = null;
-
-  const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
-
-  function vt(key, fallback) {
-    try {
-      if (window.JMAKA_I18N && typeof window.JMAKA_I18N.t === 'function') {
-        const value = window.JMAKA_I18N.t(key);
-        if (value && value !== key) return value;
-      }
-    } catch {}
-    return fallback;
-  }
-
-  function formatTime(seconds) {
-    if (!Number.isFinite(seconds)) return '00:00';
-    const total = Math.max(0, seconds);
-    const m = Math.floor(total / 60);
-    const s = Math.floor(total % 60);
-    const tenths = Math.floor((total % 1) * 10);
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
-  }
-
-  function formatDurationCompact(seconds) {
-    if (!Number.isFinite(seconds) || seconds <= 0) return '—';
-    const total = Math.max(0, Math.floor(seconds));
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  }
-
   function formatSizeMb(bytes) {
     const value = Number(bytes || 0);
     if (!Number.isFinite(value) || value <= 0) return '—';
-    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+    if (value < 104858) return `${Math.ceil(value / 1024)} ${vt('КиБ')}`;
+    return `${(value / (1024 * 1024)).toFixed(1)} ${vt('МиБ')}`;
   }
 
   function formatEta(seconds) {
@@ -192,176 +258,6 @@
     const s = total % 60;
     if (h > 0) return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  }
-
-  function getProcessSourceNames() {
-    if (Array.isArray(state.timelineClips) && state.timelineClips.length > 0) {
-      return state.timelineClips.filter((name, idx, arr) => !!name && arr.indexOf(name) === idx);
-    }
-    return state.storedName ? [state.storedName] : [];
-  }
-
-  function isInTimeline(storedName) {
-    return !!storedName && Array.isArray(state.timelineClips) && state.timelineClips.includes(storedName);
-  }
-
-  function findOriginalByStoredName(storedName) {
-    return originals.find((item) => item && item.storedName === storedName) || null;
-  }
-
-  function getClipDuration(storedName) {
-    const item = findOriginalByStoredName(storedName);
-    const duration = Number(item && item.durationSeconds);
-    return Number.isFinite(duration) && duration > 0 ? duration : 0;
-  }
-
-  function getClipTrim(storedName) {
-    if (!storedName) return null;
-    const duration = getClipDuration(storedName);
-    const saved = state.timelineClipTrims[storedName];
-    const rawStart = saved && Number.isFinite(saved.start) ? saved.start : 0;
-    const rawEnd = saved && Number.isFinite(saved.end) ? saved.end : duration;
-    if (!duration) return { start: 0, end: 0, duration: 0 };
-    const start = clamp(rawStart, 0, duration);
-    const end = clamp(rawEnd, 0, duration);
-    if (end - start >= 0.05) return { start, end, duration };
-    return { start: 0, end: duration, duration };
-  }
-
-  function sanitizeSegmentsByDuration(segments, duration) {
-    const maxDuration = Math.max(0, Number(duration) || 0);
-    if (!maxDuration) return [{ start: 0, end: 0 }];
-    const normalized = [];
-    for (const seg of Array.isArray(segments) ? segments : []) {
-      const start = clamp(Number(seg && seg.start), 0, maxDuration);
-      const end = clamp(Number(seg && seg.end), 0, maxDuration);
-      if (end - start >= 0.1) normalized.push({ start, end });
-    }
-    normalized.sort((a, b) => a.start - b.start);
-    const merged = [];
-    for (const seg of normalized) {
-      if (merged.length === 0) {
-        merged.push(seg);
-        continue;
-      }
-      const prev = merged[merged.length - 1];
-      if (seg.start <= prev.end + 0.05) prev.end = Math.max(prev.end, seg.end);
-      else merged.push(seg);
-    }
-    return merged.length > 0 ? merged : [{ start: 0, end: maxDuration }];
-  }
-
-  function setStoredClipSegments(storedName, segments, durationOverride = null) {
-    if (!storedName) return;
-    const duration = Number.isFinite(durationOverride) && durationOverride > 0
-      ? durationOverride
-      : getClipDuration(storedName);
-    const cleaned = sanitizeSegmentsByDuration(segments, duration);
-    state.timelineClipSegments[storedName] = cleaned.map((x) => ({ start: x.start, end: x.end }));
-    const trimStart = Math.min(...cleaned.map((x) => x.start));
-    const trimEnd = Math.max(...cleaned.map((x) => x.end));
-    state.timelineClipTrims[storedName] = { start: trimStart, end: trimEnd };
-  }
-
-  function getClipSegments(storedName) {
-    if (!storedName) return [];
-    const duration = getClipDuration(storedName);
-    const saved = state.timelineClipSegments[storedName];
-    if (Array.isArray(saved) && saved.length > 0) {
-      return sanitizeSegmentsByDuration(saved, duration);
-    }
-    const clipTrim = getClipTrim(storedName);
-    if (!clipTrim) return sanitizeSegmentsByDuration([], duration);
-    return sanitizeSegmentsByDuration([{ start: clipTrim.start, end: clipTrim.end }], clipTrim.duration);
-  }
-
-  function getOffsetModeKey(mode = state.outputMode) {
-    return mode === 'vidcov' ? 'vidcov' : 'episod';
-  }
-
-  function getStoredClipOffset(storedName, mode = state.outputMode) {
-    if (!storedName) return 0;
-    const raw = state.timelineClipOffsets[storedName];
-    if (Number.isFinite(raw)) return raw;
-    if (!raw || typeof raw !== 'object') return 0;
-    const modeKey = getOffsetModeKey(mode);
-    const exact = raw[modeKey];
-    if (Number.isFinite(exact)) return exact;
-    const episod = raw.episod;
-    if (Number.isFinite(episod)) return episod;
-    const vidcov = raw.vidcov;
-    if (Number.isFinite(vidcov)) return vidcov;
-    return 0;
-  }
-
-  function setStoredClipOffset(storedName, offset, mode = state.outputMode) {
-    if (!storedName) return;
-    const modeKey = getOffsetModeKey(mode);
-    const safe = Number.isFinite(offset) ? offset : 0;
-    const raw = state.timelineClipOffsets[storedName];
-    const next = raw && typeof raw === 'object'
-      ? { ...raw }
-      : (Number.isFinite(raw) ? { episod: raw } : {});
-    next[modeKey] = safe;
-    state.timelineClipOffsets[storedName] = next;
-  }
-
-  function switchOutputMode(nextMode) {
-    const normalized = nextMode === 'vidcov' ? 'vidcov' : 'episod';
-    if (state.outputMode === normalized) return;
-    const currentStoredName = state.storedName;
-    if (currentStoredName && isInTimeline(currentStoredName)) {
-      setStoredClipOffset(currentStoredName, state.verticalOffsetPx, state.outputMode);
-    }
-    state.outputMode = normalized;
-    if (state.outputMode === 'vidcov') state.muteAudio = true;
-    if (currentStoredName && isInTimeline(currentStoredName)) {
-      state.verticalOffsetPx = getStoredClipOffset(currentStoredName, state.outputMode);
-    }
-    renderPlaybackState();
-    renderCropRect();
-    renderOutputControls();
-  }
-
-  function saveActiveClipTrim() {
-    const storedName = state.storedName;
-    if (!storedName || !isInTimeline(storedName)) return;
-    normalizeSegments();
-    setStoredClipSegments(storedName, state.segments);
-    setStoredClipOffset(storedName, state.verticalOffsetPx, state.outputMode);
-  }
-
-  function normalizeSegments() {
-    const duration = state.duration || 0;
-    const minGap = 0.1;
-    const normalized = [];
-    for (const seg of state.segments) {
-      const start = clamp(Number(seg.start || 0), 0, duration);
-      const end = clamp(Number(seg.end || 0), 0, duration);
-      if (end - start >= minGap) normalized.push({ start, end });
-    }
-    normalized.sort((a, b) => a.start - b.start);
-    const merged = [];
-    for (const seg of normalized) {
-      if (merged.length === 0) {
-        merged.push(seg);
-        continue;
-      }
-      const prev = merged[merged.length - 1];
-      if (seg.start <= prev.end + 0.05) {
-        prev.end = Math.max(prev.end, seg.end);
-      } else {
-        merged.push(seg);
-      }
-    }
-    state.segments = merged.length > 0 ? merged : [{ start: 0, end: duration }];
-    state.activeSegmentIndex = clamp(state.activeSegmentIndex, 0, state.segments.length - 1);
-    state.trim = { ...state.segments[state.activeSegmentIndex] };
-  }
-
-  function setHint(text) {
-    if (videoEditHint) videoEditHint.textContent = text;
-    setStatus(text, null);
   }
 
   function setStatus(text, percent, options = {}) {
@@ -405,39 +301,13 @@
     });
   }
 
-  function setProcessing(isProcessing) {
-    if (videoProcessingOverlay) videoProcessingOverlay.classList.toggle('is-active', !!isProcessing);
-    if (videoEditSave) videoEditSave.disabled = isProcessing || getProcessSourceNames().length === 0;
-  }
-
-  function renderToolState() {
-    toolButtons.forEach((btn) => btn.classList.toggle('is-active', btn.dataset.tool === state.tool));
-    toolPanels.forEach((panel) => { panel.hidden = panel.dataset.toolPanel !== state.tool; });
-    cropRatioButtons.forEach((btn) => btn.classList.toggle('is-active', state.cropRatio === btn.dataset.cropRatio));
-    if (videoCropOverlay) videoCropOverlay.hidden = state.tool !== 'crop';
-    if (videoPreviewStage) {
-      const hasVideo = videoEditPreview && videoEditPreview.videoWidth && videoEditPreview.videoHeight;
-      videoPreviewStage.classList.toggle('is-draggable', !!hasVideo);
-    }
-    if (videoSegmentsInfo) {
-      const n = state.segments.length;
-      videoSegmentsInfo.textContent = `${n} segment${n === 1 ? '' : 's'}`;
-    }
-    if (videoAddSegment) {
-      videoAddSegment.disabled = !(state.duration > 0) || state.segments.length >= 20;
-    }
-    if (videoRemoveSegment) {
-      videoRemoveSegment.disabled = state.segments.length <= 1;
-    }
-  }
-
   function renderOverlayTemplates() {
     if (!videoOverlaySelect) return;
     const selected = state.overlayTemplateRelativePath || '';
     videoOverlaySelect.innerHTML = '';
     const empty = document.createElement('option');
     empty.value = '';
-    empty.textContent = vt('No overlay', 'No overlay');
+    empty.textContent = vt('Без шаблона');
     videoOverlaySelect.appendChild(empty);
     overlayTemplates.forEach((item) => {
       const opt = document.createElement('option');
@@ -446,12 +316,7 @@
       videoOverlaySelect.appendChild(opt);
     });
     videoOverlaySelect.value = selected;
-    if (videoOverlayRenameBtn) {
-      videoOverlayRenameBtn.disabled = !selected;
-    }
-    if (videoOverlayDeleteBtn) {
-      videoOverlayDeleteBtn.disabled = !selected;
-    }
+    renderToolState();
   }
 
   function getSelectedOverlayTemplate() {
@@ -459,67 +324,201 @@
     return overlayTemplates.find((x) => x && x.relativePath === state.overlayTemplateRelativePath) || null;
   }
 
-  function renderOverlayPreview() {
-    if (!videoOverlayPreview) return;
-    if (!state.overlayTemplateRelativePath) {
-      videoOverlayPreview.hidden = true;
-      videoOverlayPreview.removeAttribute('src');
-      return;
+  async function loadOverlayTemplates() {
+    if (!videoOverlaySelect || videoEditModal.hidden) return;
+    const signal = modalPollingController.signal;
+    try {
+      const res = await fetch(toAbsoluteUrl('video-overlay-templates'), { cache: 'no-store', signal });
+      const data = await res.json();
+      if (signal.aborted || !res.ok || !Array.isArray(data)) return;
+      overlayTemplates = data;
+      if (state.overlayTemplateRelativePath && !overlayTemplates.some((x) => x.relativePath === state.overlayTemplateRelativePath)) {
+        state.overlayTemplateRelativePath = null;
+      }
+      renderOverlayTemplates();
+      renderOverlayPreview();
+      schedulePlan();
+    } catch {
+      // keep current state silently
     }
-    videoOverlayPreview.hidden = false;
-    videoOverlayPreview.src = toAbsoluteUrl(state.overlayTemplateRelativePath);
+  }
+
+  function normalizeJobStatus(rawStatus) {
+    if (typeof rawStatus === 'string') return rawStatus.toUpperCase();
+    const enumMap = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELED', 'EXPIRED'];
+    if (Number.isInteger(rawStatus) && rawStatus >= 0 && rawStatus < enumMap.length) {
+      return enumMap[rawStatus];
+    }
+    return String(rawStatus || '').toUpperCase();
+  }
+
+  function renderToolState() {
+    const editing = isEditing();
+    const clip = displayClip();
+    const locked = !editing || busy();
+    for (const btn of toolButtons) {
+      btn.disabled = locked;
+      const active = editing && btn.dataset.tool === state.tool;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    for (const panel of toolPanels) {
+      panel.hidden = !editing || panel.dataset.toolPanel !== state.tool;
+      panel.querySelectorAll('button,input').forEach(el => { el.disabled = locked; });
+    }
+    for (const btn of cropRatioButtons) {
+      const [w, h] = btn.dataset.cropRatio.split(':').map(Number);
+      const active = Math.abs(state.aspect - w / h) < 0.0001;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    videoCropOverlay.hidden = locked || state.tool !== 'crop';
+    videoPreviewStage.classList.toggle('is-draggable', !locked);
+    videoResetBtn.disabled = locked;
+    videoResetClip.disabled = locked;
+    videoShowSource.hidden = !editing;
+    videoReturnToEdit.hidden = !clips.size || state.view === 'clip';
+    videoAddPreview.hidden = state.view !== 'library';
+    videoAddPreview.disabled = busy();
+    videoPlayMontage.disabled = !clips.size;
+    videoPlayToggle.disabled = !state.duration;
+    videoMontageScrub.hidden = !montage;
+    videoEmptyUpload.hidden = !!state.item;
+    videoEditPreview.hidden = !state.item;
+    const label = { clip: 'Клип', source: 'Исходник', result: 'Результат', library: 'Вне монтажа', montage: 'Монтаж' };
+    const position = clip ? ` ${Array.from(clips.keys()).indexOf(state.item.storedName) + 1}` : '';
+    const context = byId('videoContext');
+    context.textContent = state.item ? `${vt(label[state.view])}${position} · ${state.item.originalName || state.item.storedName}` : vt('Монтаж пуст');
+    context.title = context.textContent;
+    videoOverlayUploadBtn.disabled = videoOverlaySelect.disabled = (locked && state.view !== 'empty') || busy() || uploadingTemplate;
+    videoOverlayDeleteBtn.hidden = videoOverlayRenameBtn.hidden = !state.overlayTemplateRelativePath;
+    videoOverlayDeleteBtn.disabled = videoOverlayRenameBtn.disabled = videoOverlaySelect.disabled || !state.overlayTemplateRelativePath;
+    videoTimelineAddBtn.disabled = busy() || !!montage;
+    renderSegmentControls();
+  }
+
+  function renderOverlayPreview() {
+    const path = displayClip() && state.overlayTemplateRelativePath;
+    videoOverlayPreview.hidden = !path;
+    if (!path) videoOverlayPreview.removeAttribute('src');
+    else if (videoOverlayPreview.getAttribute('src') !== toAbsoluteUrl(path)) videoOverlayPreview.src = toAbsoluteUrl(path);
+  }
+
+  function frameGeometry() {
+    const clip = displayClip();
+    if (!clip || !videoEditPreview.videoWidth) return null;
+    const frame = clip[state.outputMode];
+    const swapped = clip.rotateDeg % 180 !== 0;
+    const width = swapped ? videoEditPreview.videoHeight : videoEditPreview.videoWidth;
+    const height = swapped ? videoEditPreview.videoWidth : videoEditPreview.videoHeight;
+    const { width: w, height: h } = videoPreviewStage.getBoundingClientRect();
+    const scale = Math.max(w / width, h / height) * frame.zoom;
+    return { frame, w, h, fullW: width * scale, fullH: height * scale, scale };
   }
 
   function renderPlaybackState() {
-    if (!videoEditPreview) return;
-    const maxOffset = getMaxVerticalOffsetPx();
-    if (Number.isFinite(maxOffset)) {
-      state.verticalOffsetPx = clamp(state.verticalOffsetPx, -maxOffset, maxOffset);
+    if (videoEditModal.hidden) return;
+    const clip = displayClip();
+    const video = videoEditPreview;
+    const nativeAspect = video.videoWidth / video.videoHeight;
+    videoPreviewStage.style.setProperty('--video-aspect', String(clip ? state.aspect : nativeAspect || 16 / 9));
+    const geometry = frameGeometry();
+    if (geometry) {
+      const { frame, w, h, fullW, fullH, scale } = geometry;
+      const dx = (0.5 - frame.offsetX) * (fullW - w);
+      const dy = (0.5 - frame.offsetY) * (fullH - h);
+      video.style.width = `${video.videoWidth * scale}px`;
+      video.style.height = `${video.videoHeight * scale}px`;
+      video.style.transform = `translate(-50%, -50%) translate(${dx}px, ${dy}px) rotate(${clip.rotateDeg}deg) scale(${clip.flipH ? -1 : 1}, ${clip.flipV ? -1 : 1})`;
+      videoSpeedRange.value = String(clip.speed);
+      videoSpeedValue.textContent = `${clip.speed}×`;
+      videoFlipH.classList.toggle('is-active', clip.flipH);
+      videoFlipV.classList.toggle('is-active', clip.flipV);
+      videoCropZoom.value = String(frame.zoom);
+      byId('videoCropZoomValue').value = `${Number(frame.zoom.toFixed(2))}×`;
     } else {
-      state.verticalOffsetPx = 0;
+      video.removeAttribute('style');
     }
-    const flipX = state.flipH ? -1 : 1;
-    const flipY = state.flipV ? -1 : 1;
-    // Shift visible content inside the fixed 16:9 viewport without moving the element box
-    // to avoid exposing empty background when panning tall/square videos.
-    videoEditPreview.style.objectPosition = `50% calc(50% + ${state.verticalOffsetPx.toFixed(2)}px)`;
-    videoEditPreview.style.transform = `rotate(${state.rotateDeg}deg) scale(${flipX}, ${flipY})`;
-    videoEditPreview.playbackRate = state.speed;
-    if (videoSpeedValue) videoSpeedValue.textContent = `${state.speed.toFixed(1)}x`;
-    if (videoFlipH) videoFlipH.classList.toggle('is-active', state.flipH);
-    if (videoFlipV) videoFlipV.classList.toggle('is-active', state.flipV);
+    if (video.playbackRate !== (clip?.speed ?? 1)) video.playbackRate = clip?.speed ?? 1;
+    renderOverlayPreview();
   }
 
-  function getMaxVerticalOffsetPx() {
-    if (!videoPreviewStage || !videoEditPreview) return 0;
-    const stageRect = videoPreviewStage.getBoundingClientRect();
-    if (!stageRect.width || !stageRect.height) return 0;
-    const vw = videoEditPreview.videoWidth || 0;
-    const vh = videoEditPreview.videoHeight || 0;
-    if (!vw || !vh) return 0;
-    const scale = Math.max(stageRect.width / vw, stageRect.height / vh);
-    const renderedH = vh * scale;
-    const extra = Math.max(0, renderedH - stageRect.height);
-    return extra / 2;
+  function dragFrame(event) {
+    if (!isEditing() || busy() || !event.isPrimary || event.button !== 0) return;
+    const geometry = frameGeometry();
+    if (!geometry) return;
+    const { frame, w, h, fullW, fullH } = geometry;
+    const handle = event.target.dataset.handle;
+    const { offsetX, offsetY } = frame;
+    let selection;
+    videoPreviewStage.classList.add('is-dragging');
+    trackPointer(event, e => {
+      const dx = e.clientX - event.clientX;
+      const dy = e.clientY - event.clientY;
+      if (!handle) {
+        if (fullW - w > 0.5) frame.offsetX = clamp(offsetX - dx / (fullW - w), 0, 1);
+        if (fullH - h > 0.5) frame.offsetY = clamp(offsetY - dy / (fullH - h), 0, 1);
+        renderPlaybackState();
+        return;
+      }
+      const left = handle.includes('l');
+      const top = handle.includes('t');
+      const width = clamp(w + (left ? -dx : dx), Math.max(12, w * frame.zoom / 8), w);
+      const height = clamp(h + (top ? -dy : dy), Math.max(12, h * frame.zoom / 8), h);
+      const x = left ? w - width : 0;
+      const y = top ? h - height : 0;
+      selection = { x, y, width, height };
+      for (const el of [videoCropRect, videoOverlayPreview]) {
+        Object.assign(el.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
+      }
+    }, canceled => {
+      videoPreviewStage.classList.remove('is-dragging');
+      videoCropRect.removeAttribute('style');
+      videoOverlayPreview.removeAttribute('style');
+      if (canceled) Object.assign(frame, { offsetX, offsetY });
+      else if (selection) {
+        const { x, y, width, height } = selection;
+        if (width / height >= 0.1 && width / height <= 10) {
+          state.aspect = width / height;
+          frame.zoom = clamp(Math.min(fullW / width, fullH / height), 1, 8);
+          if (fullW - width > 0.5) frame.offsetX = clamp((offsetX * (fullW - w) + x) / (fullW - width), 0, 1);
+          if (fullH - height > 0.5) frame.offsetY = clamp((offsetY * (fullH - h) + y) / (fullH - height), 0, 1);
+        } else setStatus(vt('Слишком узкая рамка'), 0);
+      }
+      renderPlaybackState();
+      renderToolState();
+      schedulePlan();
+    });
   }
 
-  function renderCropRect() {
-    if (!videoCropRect || !videoEditPreview || !videoCropOverlay) return;
-    const bounds = videoEditPreview.getBoundingClientRect();
-    const overlayBounds = videoCropOverlay.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-    const left = (bounds.left - overlayBounds.left) + state.crop.x * bounds.width;
-    const top = (bounds.top - overlayBounds.top) + state.crop.y * bounds.height;
-    videoCropRect.style.left = `${left}px`;
-    videoCropRect.style.top = `${top}px`;
-    videoCropRect.style.width = `${state.crop.w * bounds.width}px`;
-    videoCropRect.style.height = `${state.crop.h * bounds.height}px`;
+  function changeClip(change) {
+    if (!isEditing() || busy()) return;
+    change(displayClip());
+    renderPlaybackState();
+    renderOutputControls();
+    renderToolState();
+    updateClipLabels();
+    renderPlayhead();
+  }
+
+  function resetEdits(all) {
+    if (!isEditing() || busy()) return;
+    videoEditPreview.pause();
+    for (const name of clips.keys()) {
+      if (all || name === state.item.storedName) clips.set(name, createClip(findOriginalByStoredName(name).durationSeconds));
+    }
+    if (all) Object.assign(state, defaults());
+    videoEditPreview.currentTime = 0;
+    state.timelineZoom = 1;
+    state.timelineStartSec = 0;
+    renderAll();
+    setStatus(vt(all ? 'Правки всех клипов и настройки монтажа сброшены' : 'Правки клипа сброшены'), 0);
   }
 
   function getTimelineWindowDurationSec() {
     const duration = state.duration || 0;
     if (!duration) return 0;
-    return clamp(duration / Math.max(1, state.timelineZoom || 1), Math.min(1, duration), duration);
+    return clamp(duration / Math.max(1, state.timelineZoom || 1), Math.min(0.5, duration), duration);
   }
 
   function clampTimelineStart() {
@@ -596,44 +595,228 @@
   }
 
   function renderTimeline() {
-    if (!videoTimelineStrip || !videoTimelineSegments) return;
-    const rect = videoTimelineStrip.getBoundingClientRect();
-    const duration = state.duration || 0;
-    const timelineWindow = getTimelineWindow();
-    videoTimelineSegments.innerHTML = '';
-    if (rect.width > 0 && duration > 0) {
-      state.segments.forEach((seg, index) => {
-        const visStart = Math.max(seg.start, timelineWindow.start);
-        const visEnd = Math.min(seg.end, timelineWindow.end);
-        if (visEnd <= visStart) return;
-        const startX = timelineTimeToX(visStart, rect.width);
-        const endX = timelineTimeToX(visEnd, rect.width);
+    const width = videoTimelineSegments.clientWidth;
+    const windowSec = getTimelineWindow();
+    videoTimelineSegments.replaceChildren();
+    if (width && state.duration && displayClip()) {
+      state.segments.forEach((segment, index) => {
+        if (segment.end <= windowSec.start || segment.start >= windowSec.end) return;
+        const start = timelineTimeToX(segment.start, width);
+        const end = timelineTimeToX(segment.end, width);
         const node = document.createElement('div');
         node.className = 'timeline-selection';
-        if (index === state.activeSegmentIndex) node.classList.add('is-active');
+        node.classList.toggle('is-active', index === state.activeSegmentIndex);
         node.dataset.index = String(index);
-        node.style.left = `${startX}px`;
-        node.style.width = `${Math.max(0, endX - startX)}px`;
-        node.innerHTML = '<span class="timeline-handle start" data-handle="start"></span><span class="timeline-handle end" data-handle="end"></span>';
+        node.style.left = `${start}px`;
+        node.style.width = `${end - start}px`;
+        for (const edge of ['start', 'end']) {
+          if (!isEditing() || busy() || segment[edge] < windowSec.start || segment[edge] > windowSec.end) continue;
+          const handle = document.createElement('span');
+          handle.className = `timeline-handle ${edge}`;
+          handle.dataset.handle = edge;
+          node.appendChild(handle);
+        }
         videoTimelineSegments.appendChild(node);
       });
     }
-
-    const active = state.segments[state.activeSegmentIndex] || { start: 0, end: 0 };
-    if (videoTrimStartLabel) videoTrimStartLabel.textContent = formatTime(active.start);
-    if (videoTrimEndLabel) videoTrimEndLabel.textContent = formatTime(active.end);
-    if (videoDuration) videoDuration.textContent = formatTime(duration);
-    if (videoTimelineZoomLabel) videoTimelineZoomLabel.textContent = `${(state.timelineZoom || 1).toFixed(1)}x`;
-
+    const active = state.segments[state.activeSegmentIndex] || { start: 0, end: state.duration };
+    videoTrimStartLabel.textContent = formatTime(active.start);
+    videoTrimEndLabel.textContent = formatTime(active.end);
+    videoTimelineZoomLabel.textContent = `${state.timelineZoom.toFixed(1)}×`;
+    videoSegmentsInfo.textContent = state.segments.length ? `${state.activeSegmentIndex + 1} / ${state.segments.length}` : '';
     queueFilmstripRender(false);
     renderPlayhead();
     renderTimelineOverview();
-    renderToolState();
+    renderSegmentControls();
+  }
+
+  function freeInterval() {
+    let best = null;
+    let previous = 0;
+    for (const segment of [...state.segments, { start: state.duration }]) {
+      const length = segment.start - previous;
+      if (length >= minSegment) {
+        const gap = { start: previous, end: segment.start };
+        if (videoEditPreview.currentTime >= previous && videoEditPreview.currentTime <= segment.start) return gap;
+        if (!best || length > best.end - best.start) best = gap;
+      }
+      previous = segment.end;
+    }
+    return best;
+  }
+
+  function splitIndex() {
+    const time = videoEditPreview.currentTime;
+    return state.segments.findIndex(seg => time >= seg.start + minSegment && time <= seg.end - minSegment);
+  }
+
+  function renderSegmentControls() {
+    const disabled = !isEditing() || busy() || !!timelineDrag;
+    const full = state.segments.length >= maxSegments;
+    videoSplitSegment.disabled = disabled || full || splitIndex() < 0;
+    videoAddSegment.disabled = disabled || full || !freeInterval();
+    videoRemoveSegment.disabled = disabled || state.segments.length < 2;
+  }
+
+  function editSegments(action) {
+    if (!isEditing() || busy() || timelineDrag) return;
+    const clip = displayClip();
+    const segments = clip.segments;
+    if (action === 'remove') {
+      if (segments.length < 2) return;
+      segments.splice(clip.active, 1);
+      clip.active = Math.min(clip.active, segments.length - 1);
+    } else {
+      if (segments.length >= maxSegments) return;
+      if (action === 'split') {
+        const index = splitIndex();
+        if (index < 0) return;
+        const time = videoEditPreview.currentTime;
+        const { start, end } = segments[index];
+        segments.splice(index, 1, { start, end: time }, { start: time, end });
+        clip.active = index + 1;
+      } else {
+        const gap = freeInterval();
+        if (!gap) return;
+        segments.push(gap);
+        segments.sort((a, b) => a.start - b.start);
+        clip.active = segments.indexOf(gap);
+      }
+    }
+    videoEditPreview.pause();
+    videoEditPreview.currentTime = segments[clip.active].start;
+    finishSegmentEdit();
+  }
+
+  function finishSegmentEdit() {
+    renderTimeline();
+    updateClipLabels();
+    schedulePlan();
+    renderSaveButton();
+  }
+
+  function timelinePointerToTime(clientX) {
+    const rect = videoTimelineSegments.getBoundingClientRect();
+    return timelineXToTime(clientX - rect.left, rect.width);
+  }
+
+  function trackPointer(event, move, finish) {
+    const target = event.currentTarget;
+    const id = event.pointerId;
+    const button = event.button === 1 ? 4 : 1;
+    const drag = new AbortController();
+    const options = { signal: drag.signal };
+    const stop = e => {
+      if (drag.signal.aborted || (e.pointerId != null && e.pointerId !== id)) return;
+      drag.abort();
+      if (target.hasPointerCapture(id)) target.releasePointerCapture(id);
+      finish?.(e.type !== 'pointerup' && e.type !== 'pointermove');
+    };
+    target.setPointerCapture(id);
+    target.addEventListener('pointermove', e => {
+      if (e.pointerId !== id) return;
+      if (!(e.buttons & button)) return stop(e);
+      move(e);
+    }, options);
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      target.addEventListener(type, stop, options);
+    }
+    window.addEventListener('blur', stop, options);
+    modalPollingController.signal.addEventListener('abort', stop, options);
+    event.preventDefault();
+  }
+
+  function adjustSegment(segments, index, edge, delta, duration) {
+    const original = segments[index];
+    const left = segments[index - 1]?.end ?? 0;
+    const right = segments[index + 1]?.start ?? duration;
+    const { start, end } = original;
+    if (edge === 'start') return { start: clamp(start + delta, left, end - minSegment), end };
+    if (edge === 'end') return { start, end: clamp(end + delta, start + minSegment, right) };
+    const shift = clamp(delta, left - start, right - end);
+    return { start: start + shift, end: end + shift };
+  }
+
+  function handleTimelinePointerDown(event) {
+    if (!event.isPrimary || event.button > 1 || !state.duration || timelineDrag) return;
+    const startX = event.clientX;
+    const secPerPx = getTimelineWindowDurationSec() / videoTimelineSegments.clientWidth;
+    if (event.button === 1 || event.altKey) {
+      const initial = state.timelineStartSec;
+      trackPointer(event, e => {
+        state.timelineStartSec = initial - (e.clientX - startX) * secPerPx;
+        clampTimelineStart();
+        renderTimeline();
+      });
+      return;
+    }
+    if (montage) exitMontage();
+    const selection = event.target.closest('.timeline-selection');
+    const seek = e => {
+      videoEditPreview.currentTime = timelinePointerToTime(e.clientX);
+      renderPlayhead();
+    };
+    videoEditPreview.pause();
+    if (!selection || !isEditing() || busy()) {
+      seek(event);
+      trackPointer(event, seek);
+      return;
+    }
+
+    const clip = displayClip();
+    const index = clip.active = Number(selection.dataset.index);
+    const edge = event.target.dataset.handle;
+    if (!edge) seek(event);
+    const { segments } = clip;
+    const draft = segments.slice();
+    timelineDrag = { draft };
+    renderTimeline();
+    renderSaveButton();
+    trackPointer(event, e => {
+      const delta = (e.clientX - startX) * secPerPx;
+      draft[index] = adjustSegment(segments, index, edge, delta, state.duration);
+      if (edge) videoEditPreview.currentTime = draft[index][edge];
+      else seek(e);
+      renderTimeline();
+    }, canceled => {
+      if (!canceled && displayClip() === clip) clip.segments = draft;
+      timelineDrag = null;
+      finishSegmentEdit();
+    });
+  }
+
+  function handleTimelineWheel(event) {
+    if (timelineDrag || !state.duration || !videoTimelineStrip) return;
+    event.preventDefault();
+    const rect = videoTimelineStrip.getBoundingClientRect();
+    const x = clamp(event.clientX - rect.left, 0, rect.width);
+    const anchor = timelineXToTime(x, rect.width);
+    if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      const windowDur = getTimelineWindowDurationSec();
+      const shiftSec = (windowDur * (event.deltaX || event.deltaY)) / Math.max(1, rect.width);
+      panTimelineBy(shiftSec);
+    } else {
+      const factor = event.deltaY > 0 ? 1 / 1.18 : 1.18;
+      setTimelineZoom((state.timelineZoom || 1) * factor, anchor);
+    }
+    renderTimeline();
+  }
+
+  function setOverviewCenterByClientX(clientX) {
+    if (!videoTimelineOverview || !state.duration) return;
+    const rect = videoTimelineOverview.getBoundingClientRect();
+    if (!rect.width) return;
+    const x = clamp(clientX - rect.left, 0, rect.width);
+    const centerSec = (x / rect.width) * state.duration;
+    const half = getTimelineWindowDurationSec() / 2;
+    state.timelineStartSec = centerSec - half;
+    clampTimelineStart();
+    renderTimeline();
   }
 
   function drawFilmstripPlaceholder() {
     if (!videoTimelineCanvas || !videoTimelineStrip) return;
-    const rect = videoTimelineStrip.getBoundingClientRect();
+    const rect = videoTimelineSegments.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const canvas = videoTimelineCanvas;
     const ctx = canvas.getContext('2d');
@@ -657,438 +840,272 @@
     }
   }
 
-  function drawFilmstripFromCache(baseToken, window, width, height) {
-    const cached = timelinePreviewState.cachedCanvas;
-    if (!cached || !timelinePreviewState.baseToken || timelinePreviewState.baseToken !== baseToken) return false;
-    const oldStart = timelinePreviewState.windowStart;
-    const oldEnd = timelinePreviewState.windowEnd;
-    const oldDur = oldEnd - oldStart;
-    const newDur = window.end - window.start;
-    if (!oldDur || !newDur) return false;
-    const overlapStart = Math.max(oldStart, window.start);
-    const overlapEnd = Math.min(oldEnd, window.end);
-    const ctx = videoTimelineCanvas && videoTimelineCanvas.getContext('2d');
-    if (!ctx || overlapEnd <= overlapStart) return false;
-
-    drawFilmstripPlaceholder();
-    const sx = ((overlapStart - oldStart) / oldDur) * cached.width;
-    const sw = ((overlapEnd - overlapStart) / oldDur) * cached.width;
-    const dx = ((overlapStart - window.start) / newDur) * width;
-    const dw = ((overlapEnd - overlapStart) / newDur) * width;
-    const y = 6;
-    const h = height - 12;
-    ctx.drawImage(cached, sx, y, sw, h, dx, y, dw, h);
-    return true;
-  }
-
-  async function renderFilmstripAsync(opts) {
-    const { width, height, frameCount, timelineWindow, baseToken, nonce, src } = opts;
-    const canvas = videoTimelineCanvas;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const captureVideo = document.createElement('video');
-    captureVideo.crossOrigin = 'anonymous';
-    captureVideo.muted = true;
-    captureVideo.preload = 'auto';
-    captureVideo.src = src;
-
-    const frameCanvas = document.createElement('canvas');
-    const frameCtx = frameCanvas.getContext('2d');
-    if (!frameCtx) return;
-
-    await new Promise((resolve) => {
-      const done = () => resolve();
-      captureVideo.addEventListener('loadedmetadata', done, { once: true });
-      captureVideo.addEventListener('error', done, { once: true });
-    });
-    if (nonce !== timelinePreviewState.renderNonce) return;
-    if (!captureVideo.videoWidth || !captureVideo.videoHeight) return;
-
-    frameCanvas.width = captureVideo.videoWidth;
-    frameCanvas.height = captureVideo.videoHeight;
-    drawFilmstripPlaceholder();
-
-    const drawFrameAtIndex = (index) => {
-      const x = Math.floor(index * (width / frameCount));
-      const nextX = Math.floor((index + 1) * (width / frameCount));
-      const w = Math.max(1, nextX - x - 1);
-      const y = 6;
-      const h = height - 12;
-      frameCtx.clearRect(0, 0, frameCanvas.width, frameCanvas.height);
-      frameCtx.drawImage(captureVideo, 0, 0, frameCanvas.width, frameCanvas.height);
-      ctx.drawImage(frameCanvas, x + 1, y, w, h);
-      ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
-      ctx.strokeRect(x + 0.5, y + 0.5, w + 1, h - 1);
-    };
-
-    for (let i = 0; i < frameCount; i++) {
-      if (nonce !== timelinePreviewState.renderNonce) return;
-      const t = frameCount === 1
-        ? timelineWindow.start
-        : timelineWindow.start + (i / (frameCount - 1)) * Math.max(0, timelineWindow.duration - 0.05);
-      try {
-        await new Promise((resolve) => {
-          const done = () => {
-            captureVideo.removeEventListener('seeked', done);
-            resolve();
-          };
-          captureVideo.addEventListener('seeked', done, { once: true });
-          captureVideo.currentTime = t;
-        });
-        if (nonce !== timelinePreviewState.renderNonce) return;
-        drawFrameAtIndex(i);
-      } catch {
-        // ignore and keep what we have
-      }
-    }
-
-    const cacheCanvas = document.createElement('canvas');
-    cacheCanvas.width = width;
-    cacheCanvas.height = height;
-    const cacheCtx = cacheCanvas.getContext('2d');
-    if (cacheCtx) cacheCtx.drawImage(canvas, 0, 0);
-    timelinePreviewState.cachedCanvas = cacheCanvas;
-    timelinePreviewState.baseToken = baseToken;
-    timelinePreviewState.windowStart = timelineWindow.start;
-    timelinePreviewState.windowEnd = timelineWindow.end;
+  function stopFilmstrip() {
+    window.clearTimeout(timelinePreviewState.renderTimerId);
+    timelinePreviewState.cleanup?.();
+    timelinePreviewState.dirty = true;
   }
 
   function queueFilmstripRender(force) {
-    if (!videoEditPreview || !videoTimelineCanvas || !state.duration) {
-      drawFilmstripPlaceholder();
-      return;
-    }
-
+    if (videoEditModal.hidden) return;
     const canvas = videoTimelineCanvas;
-    const width = canvas.width || Math.floor(videoTimelineStrip.getBoundingClientRect().width || 0);
-    const height = canvas.height || Math.floor(videoTimelineStrip.getBoundingClientRect().height || 0);
-    if (!width || !height) {
-      drawFilmstripPlaceholder();
-      return;
-    }
-
-    const frameWidth = Math.max(40, Math.floor(width / 16));
-    const frameCount = Math.max(6, Math.ceil(width / frameWidth));
-    const timelineWindow = getTimelineWindow();
-    const src = videoEditPreview.currentSrc || videoEditPreview.src || '';
-    const baseToken = `${src}|${state.duration}|${width}x${height}`;
-    const sourceToken = `${baseToken}|${timelineWindow.start.toFixed(3)}|${timelineWindow.end.toFixed(3)}|${frameCount}`;
-    if (!force && !timelinePreviewState.dirty && timelinePreviewState.sourceToken === sourceToken) {
-      return;
-    }
-
-    timelinePreviewState.sourceToken = sourceToken;
-    timelinePreviewState.frameCount = frameCount;
+    const width = videoTimelineStrip.clientWidth;
+    const height = videoTimelineStrip.clientHeight;
+    if (!width || !height) return;
+    const range = getTimelineWindow();
+    const src = videoEditPreview.src;
+    const token = `${src}|${width}x${height}|${range.start}|${range.end}`;
+    if (!force && !timelinePreviewState.dirty && timelinePreviewState.sourceToken === token) return;
+    stopFilmstrip();
+    drawFilmstripPlaceholder();
+    if (!state.duration || !src) return;
     timelinePreviewState.dirty = false;
-
-    if (!force) {
-      drawFilmstripFromCache(baseToken, timelineWindow, width, height);
-    } else {
-      drawFilmstripPlaceholder();
-    }
-
-    window.clearTimeout(timelinePreviewState.renderTimerId);
-    const nonce = timelinePreviewState.renderNonce + 1;
-    timelinePreviewState.renderNonce = nonce;
-    const delay = force ? 0 : 140;
+    timelinePreviewState.sourceToken = token;
     timelinePreviewState.renderTimerId = window.setTimeout(() => {
-      renderFilmstripAsync({ width, height, frameCount, timelineWindow, baseToken, nonce, src });
-    }, delay);
+      const ctx = canvas.getContext('2d');
+      const video = document.createElement('video');
+      const count = clamp(Math.ceil(width / 60), 5, 18);
+      const step = width / count;
+      let index = 0;
+      const timeout = window.setTimeout(cleanup, 20000);
+      function cleanup() {
+        window.clearTimeout(timeout);
+        video.onerror = video.onloadedmetadata = video.onseeked = null;
+        video.removeAttribute('src');
+        video.load();
+        timelinePreviewState.cleanup = null;
+      }
+      function seek() {
+        video.currentTime = Math.min(video.duration - 0.001, range.start + (index + 0.5) * range.duration / count);
+      }
+      timelinePreviewState.cleanup = cleanup;
+      video.muted = true;
+      video.playsInline = true;
+      video.onerror = cleanup;
+      video.onloadedmetadata = seek;
+      video.onseeked = () => {
+        const scale = Math.max(step / video.videoWidth, height / video.videoHeight);
+        const w = step / scale;
+        const h = height / scale;
+        ctx.drawImage(video, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h,
+          index * step, 0, step - 1, height);
+        if (++index === count) cleanup();
+        else seek();
+      };
+      video.src = src;
+    }, force ? 0 : 140);
   }
 
   function renderPlayhead() {
-    if (!videoTimelinePlayhead || !videoTimelineStrip || !videoEditPreview || !state.duration) return;
-    const rect = videoTimelineStrip.getBoundingClientRect();
-    const x = timelineTimeToX(videoEditPreview.currentTime, rect.width);
-    videoTimelinePlayhead.style.left = `${x}px`;
-    if (videoCurrentTime) videoCurrentTime.textContent = formatTime(videoEditPreview.currentTime);
+    const current = pendingSeek?.time ?? (videoEditPreview.currentTime || 0);
+    const windowSec = getTimelineWindow();
+    videoTimelinePlayhead.hidden = !state.duration || current < windowSec.start || current > windowSec.end;
+    videoTimelinePlayhead.style.left = `${timelineTimeToX(current, videoTimelineSegments.clientWidth)}px`;
+    const part = montage?.parts[montage.index];
+    const elapsed = part ? part.at + (clamp(current, part.start, part.end) - part.start) / part.speed : current;
+    videoCurrentTime.textContent = formatTime(elapsed);
+    videoDuration.textContent = formatTime(montage ? montage.duration : state.duration);
+    if (montage && scrubResume == null) videoMontageScrub.value = String(elapsed);
+    renderSegmentControls();
+  }
+
+  let playbackFrame = 0;
+  let playIntent = 0;
+  let startingPlayback = null;
+  const wantsPlayback = () => pendingSeek?.play ?? (startingPlayback === playIntent || !videoEditPreview.paused);
+  let audioPreview = null;
+
+  // Browsers without AudioTrackList play a separate copy of the selected AAC stream.
+  function setPreviewAudio() {
+    const clip = displayClip();
+    const track = clip?.audioTrack ?? 0;
+    const muted = !!clip && (state.muteAudio || state.outputMode === 'vidcov' || track < 0);
+    const tracks = videoEditPreview.audioTracks;
+    const hasTracks = tracks && tracks.length > track;
+    const external = !muted && !hasTracks && track > 0;
+    videoEditPreview.muted = muted || external;
+    if (hasTracks && !muted) {
+      for (let i = 0; i < tracks.length; i++) tracks[i].enabled = i === track;
+    }
+    const key = external ? `${state.item.storedName}/${track}` : '';
+    if (key === (audioPreview?.key || '')) return;
+    if (audioPreview) {
+      audioPreview.controller.abort();
+      audioPreview.media.pause();
+      URL.revokeObjectURL(audioPreview.media.src);
+      audioPreview = null;
+    }
+    if (!key) return;
+    const current = audioPreview = { key, controller: new AbortController(), media: new Audio() };
+    current.ready = fetch(toAbsoluteUrl(`video/audio/${key}`), { signal: current.controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const blob = await response.blob();
+        if (audioPreview === current) current.media.src = URL.createObjectURL(blob);
+      })
+      .catch(() => {
+        if (audioPreview === current) setStatus(vt('Не удалось прослушать дорожку'), 0);
+      });
+  }
+
+  function syncAudio() {
+    const media = audioPreview?.media;
+    if (!media?.src || videoEditPreview.paused || videoEditPreview.seeking) return;
+    if (Math.abs(media.currentTime - videoEditPreview.currentTime) > 0.1) media.currentTime = videoEditPreview.currentTime;
+    media.playbackRate = videoEditPreview.playbackRate;
+    if (media.paused && !media.ended) media.play().catch(() => setStatus(vt('Не удалось прослушать дорожку'), 0));
+  }
+
+  async function playPreview() {
+    const intent = ++playIntent;
+    startingPlayback = intent;
+    videoPlayToggle.textContent = '⏸';
+    if (audioPreview) await audioPreview.ready;
+    if (intent !== playIntent || videoEditModal.hidden) return;
+    try {
+      await videoEditPreview.play();
+    } catch (error) {
+      if (error.name !== 'AbortError' && intent === playIntent) setStatus(vt('Не удалось воспроизвести видео'), 0);
+    } finally {
+      if (intent === playIntent) {
+        startingPlayback = null;
+        videoPlayToggle.textContent = videoEditPreview.paused ? '▶' : '⏸';
+      }
+    }
+  }
+
+  function startMontage(fromBeginning) {
+    if (!clips.size) return;
+    revealPreview();
+    const parts = [];
+    let duration = 0;
+    for (const [name, clip] of clips) {
+      for (const [index, segment] of clip.segments.entries()) {
+        parts.push({ ...segment, name, index, at: duration, speed: clip.speed });
+        duration += (segment.end - segment.start) / clip.speed;
+      }
+    }
+    const time = videoEditPreview.currentTime;
+    let index = fromBeginning ? 0 : parts.findIndex(p => p.name === state.item?.storedName && time < p.end);
+    if (index < 0) index = 0;
+    montage = { parts, index, duration };
+    videoMontageScrub.max = String(duration);
+    const part = parts[index];
+    const start = !fromBeginning && part.name === state.item?.storedName && time < part.end ? Math.max(time, part.start) : part.start;
+    playPart(index, start, true);
+  }
+
+  function playPart(index, time, play) {
+    const part = montage.parts[index];
+    const changed = index !== montage.index;
+    montage.index = index;
+    if (state.item?.storedName !== part.name) {
+      selectPreview(findOriginalByStoredName(part.name), 'montage', time, play);
+      return;
+    }
+    if (pendingSeek) {
+      state.view = 'montage';
+      pendingSeek = { time, play };
+      renderPlayhead();
+      return;
+    }
+    const entering = state.view !== 'montage';
+    state.view = 'montage';
+    if (entering) {
+      renderAll();
+      selectLibraryRow();
+    } else if (changed) renderTimeline();
+    if (Math.abs(videoEditPreview.currentTime - time) > 0.001) videoEditPreview.currentTime = time;
+    renderPlayhead();
+    if (play && videoEditPreview.paused) playPreview();
+  }
+
+  function exitMontage() {
+    if (!montage) return;
+    playIntent++;
+    videoPlayToggle.textContent = '▶';
+    montage = null;
+    scrubResume = null;
+    videoEditPreview.pause();
+    state.view = 'clip';
+    renderAll();
+    selectLibraryRow();
+  }
+
+  function advancePlayback() {
+    if (!montage || !state.duration || videoEditPreview.seeking || scrubResume != null) return;
+    const { parts, index } = montage;
+    const part = parts[index];
+    if (!videoEditPreview.ended && (videoEditPreview.paused || videoEditPreview.currentTime < part.end)) return;
+    const next = parts[index + 1];
+    if (!next) {
+      exitMontage();
+      videoEditPreview.currentTime = Math.max(part.start, part.end - 0.04);
+      return;
+    }
+    const continuous = part.name === next.name && part.end === next.start;
+    if (continuous) {
+      montage.index++;
+      renderTimeline();
+    }
+    else playPart(index + 1, next.start, true);
+  }
+
+  function tick() {
+    window.cancelAnimationFrame(playbackFrame);
+    advancePlayback();
+    renderPlayhead();
+    if (!videoEditPreview.paused) playbackFrame = window.requestAnimationFrame(tick);
   }
 
   function renderOutputControls() {
-    const isVidcovMode = state.outputMode === 'vidcov';
-    if (videoTargetSize) videoTargetSize.value = String(state.targetSizeMb);
-    if (videoEditSave) videoEditSave.disabled = getProcessSourceNames().length === 0;
-    if (videoMuteLabel) videoMuteLabel.textContent = state.muteAudio ? 'Unmute' : 'Mute';
-    if (videoMuteAudio) {
-      videoMuteAudio.checked = !!state.muteAudio;
-      videoMuteAudio.disabled = isVidcovMode;
+    const vidcov = state.outputMode === 'vidcov';
+    const locked = !isEditing() || busy();
+    const muted = vidcov || state.muteAudio;
+    videoMuteAudio.checked = muted;
+    videoMuteAudio.disabled = locked || vidcov;
+    videoMuteLabel.textContent = vt('Без звука');
+    videoMuteLabel.parentElement.classList.toggle('is-active', muted);
+    videoMuteLabel.parentElement.classList.toggle('is-locked', locked || vidcov);
+    videoModeVidcov.disabled = locked;
+    videoModeVidcov.classList.toggle('is-active', vidcov);
+    videoModeVidcov.setAttribute('aria-pressed', String(vidcov));
+    for (const btn of sizeLimitButtons) {
+      const active = !vidcov && parseFloat(btn.dataset.sizeLimit) === state.targetSizeMb;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = locked;
     }
-    const muteWrap = videoMuteLabel ? (videoMuteLabel.closest('.video-bottom-mute') || videoMuteLabel.closest('.tool-toggle')) : null;
-    if (muteWrap) {
-      muteWrap.classList.toggle('is-active', state.muteAudio);
-      muteWrap.classList.toggle('is-locked', isVidcovMode);
-      muteWrap.setAttribute('aria-pressed', state.muteAudio ? 'true' : 'false');
+    const clip = displayClip();
+    const count = state.item?.audioTrackCount ?? 1;
+    videoAudioTrack.hidden = !clip || count === 0;
+    videoAudioTrack.disabled = locked || muted;
+    if (clip && count) {
+      const options = [new Option(vt('Клип без звука'), '-1')];
+      for (let i = 0; i < count; i++) options.push(new Option(`${vt('Дорожка')} ${i + 1}`, String(i)));
+      videoAudioTrack.replaceChildren(...options);
+      videoAudioTrack.value = String(clip.audioTrack);
     }
-    if (videoModeVidcov) {
-      videoModeVidcov.classList.toggle('is-active', isVidcovMode);
-      videoModeVidcov.setAttribute('aria-pressed', isVidcovMode ? 'true' : 'false');
-    }
-    sizeLimitButtons.forEach((btn) => {
-      const isActive = !isVidcovMode && btn.dataset.sizeLimit === state.selectedSizeLimit;
-      btn.classList.toggle('is-active', isActive);
-      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-    });
+    setPreviewAudio();
+    videoUploadBtn.disabled = videoEmptyUpload.disabled = busy();
+    videoCancelJob.hidden = !pendingJob;
+    schedulePlan();
+    renderSaveButton();
   }
 
   function renderAll() {
-    normalizeSegments();
-    renderToolState();
+    renderOverlayTemplates();
     renderPlaybackState();
-    renderCropRect();
     renderTimeline();
     renderTimelineClipControls();
     renderOutputControls();
-    renderOverlayTemplates();
-    renderOverlayPreview();
-  }
-
-  async function loadVideoHistory() {
-    if (!videoOriginalsList || !videoProcessedList) return;
-    videoOriginalsList.textContent = vt('loading', 'Loading...');
-    videoProcessedList.textContent = vt('loading', 'Loading...');
-    try {
-      const res = await fetch(toAbsoluteUrl('video-history'), { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data)) {
-        videoOriginalsList.textContent = vt('loadError', 'Loading error.');
-        videoProcessedList.textContent = vt('loadError', 'Loading error.');
-        return;
-      }
-      originals = data.filter((item) => item && item.kind !== 'processed');
-      processed = data.filter((item) => item && item.kind === 'processed');
-      const knownOriginals = new Set(originals.map((item) => item.storedName));
-      state.timelineClips = state.timelineClips.filter((storedName) => knownOriginals.has(storedName));
-      state.timelineClipTrims = Object.fromEntries(
-        Object.entries(state.timelineClipTrims).filter(([storedName]) => knownOriginals.has(storedName))
-      );
-      state.timelineClipSegments = Object.fromEntries(
-        Object.entries(state.timelineClipSegments).filter(([storedName]) => knownOriginals.has(storedName))
-      );
-      state.timelineClipOffsets = Object.fromEntries(
-        Object.entries(state.timelineClipOffsets).filter(([storedName]) => knownOriginals.has(storedName))
-      );
-      renderVideoLists();
-      renderTimelineClipControls();
-      if (processed.length === 0) {
-        setHint(vt('Results are empty for now.', 'Results are empty for now.'));
-      }
-    } catch {
-      videoOriginalsList.textContent = vt('loadError', 'Loading error.');
-      videoProcessedList.textContent = vt('loadError', 'Loading error.');
-    }
-  }
-
-  async function loadOverlayTemplates() {
-    if (!videoOverlaySelect) return;
-    try {
-      const res = await fetch(toAbsoluteUrl('video-overlay-templates'), { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data)) return;
-      overlayTemplates = data;
-      if (state.overlayTemplateRelativePath && !overlayTemplates.some((x) => x.relativePath === state.overlayTemplateRelativePath)) {
-        state.overlayTemplateRelativePath = null;
-      }
-      renderOverlayTemplates();
-      renderOverlayPreview();
-    } catch {
-      // keep current state silently
-    }
-  }
-
-  function normalizeJobStatus(rawStatus) {
-    if (typeof rawStatus === 'string') return rawStatus.toUpperCase();
-    const enumMap = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELED', 'EXPIRED'];
-    if (Number.isInteger(rawStatus) && rawStatus >= 0 && rawStatus < enumMap.length) {
-      return enumMap[rawStatus];
-    }
-    return String(rawStatus || '').toUpperCase();
-  }
-
-  async function waitForJobCompletion(jobId, timeoutMs = 180000, onProgress, pollMs = 1000, signal) {
-    const started = Date.now();
-    const terminal = new Set(['SUCCEEDED', 'FAILED', 'CANCELED', 'EXPIRED']);
-
-    while (Date.now() - started < timeoutMs) {
-      const res = await fetch(toAbsoluteUrl(`video/jobs/${jobId}`), { cache: 'no-store', signal });
-      let data;
-      try { data = await res.json(); } catch { data = null; }
-      if (!res.ok) {
-        throw new Error(data && data.error ? data.error : vt('Failed to get job status', 'Failed to get job status'));
-      }
-
-      const status = normalizeJobStatus(data && data.status);
-      if (typeof onProgress === 'function') {
-        onProgress({
-          status,
-          progress: parseProgressPercent(data && data.progress),
-          rawProgress: data && data.progress
-        });
-      }
-      if (terminal.has(status)) {
-        return { ...data, status };
-      }
-
-      await waitForPollDelay(Math.max(150, pollMs), signal);
-    }
-
-    throw new Error(vt('Job completion timeout', 'Job completion timeout'));
-  }
-
-  async function waitForUploadNormalizeCompletion(jobId, timeoutMs = 1800000, onProgress, pollMs = 1000, signal) {
-    const started = Date.now();
-    const terminal = new Set(['SUCCEEDED', 'FAILED']);
-
-    while (Date.now() - started < timeoutMs) {
-      const res = await fetch(toAbsoluteUrl(`video/upload-jobs/${jobId}`), { cache: 'no-store', signal });
-      let data;
-      try { data = await res.json(); } catch { data = null; }
-      if (!res.ok) {
-        throw new Error(data && data.error ? data.error : vt('videoNormalizeStatusError', 'Failed to get normalization status'));
-      }
-
-      const status = normalizeJobStatus(data && data.status);
-      const progress = parseProgressPercent(data && data.progress);
-      if (typeof onProgress === 'function') {
-        onProgress({ status, progress, raw: data });
-      }
-      if (terminal.has(status)) {
-        return { ...data, status };
-      }
-
-      await waitForPollDelay(Math.max(200, pollMs), signal);
-    }
-
-    throw new Error(vt('videoNormalizeTimeout', 'Video normalization timed out'));
-  }
-
-  function renderVideoLists() {
-    if (!videoOriginalsList || !videoProcessedList) return;
-    videoOriginalsList.textContent = '';
-    videoProcessedList.textContent = '';
-
-    const renderItem = (item, listEl, isProcessed) => {
-      const row = document.createElement('div');
-      row.className = 'video-list-item';
-      if (isProcessed) row.classList.add('is-processed');
-      if (!isProcessed && item.storedName === state.storedName) row.classList.add('is-active');
-      row.addEventListener('click', () => {
-        if (!item.relativePath) return;
-        saveActiveClipTrim();
-        const url = withCacheBust ? withCacheBust(item.relativePath, item.storedName) : item.relativePath;
-        if (videoEditPreview) {
-          videoEditPreview.src = url;
-          timelinePreviewState.dirty = true;
-        }
-        if (isProcessed) {
-          setHint(vt('previewingResultChooseOriginal', 'Previewing result. Choose an original to process.'));
-          return;
-        }
-        state.storedName = item.storedName;
-        setHint(vt('selectSegmentsAndProcess', 'Select timeline segments and click Process.'));
-        renderOutputControls();
-        renderTimelineClipControls();
-        renderVideoLists();
-      });
-
-      const thumb = document.createElement('div');
-      thumb.className = 'video-thumb';
-      if (item.relativePath) {
-        const videoThumb = document.createElement('video');
-        videoThumb.className = 'video-thumb-media';
-        videoThumb.muted = true;
-        videoThumb.preload = 'metadata';
-        videoThumb.src = toAbsoluteUrl(item.relativePath);
-        videoThumb.playsInline = true;
-        videoThumb.addEventListener('loadeddata', () => {
-          try { videoThumb.currentTime = Math.min(0.2, Math.max(0, (item.durationSeconds || 0) / 10)); } catch { /* ignore */ }
-        }, { once: true });
-        thumb.appendChild(videoThumb);
-      } else {
-        thumb.textContent = 'MP4';
-      }
-      const meta = document.createElement('div');
-      meta.className = 'video-list-meta';
-      const details = document.createElement('div');
-      details.textContent = `${formatDurationCompact(item.durationSeconds)} · ${formatSizeMb(item.size)}`;
-      meta.appendChild(details);
-
-      const actions = document.createElement('div');
-      actions.className = 'video-list-actions';
-      if (item.relativePath) {
-        const dl = document.createElement('a');
-        dl.className = 'btn small';
-        dl.textContent = '💾';
-        dl.href = toAbsoluteUrl(item.relativePath);
-        dl.download = item.originalName || item.storedName || 'video.mp4';
-        dl.addEventListener('click', (event) => event.stopPropagation());
-        actions.appendChild(dl);
-      }
-
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'btn small';
-      del.setAttribute('aria-label', vt('deleteVideo', 'Delete video'));
-      del.textContent = '✖';
-      del.addEventListener('click', async (event) => {
-        event.stopPropagation();
-        del.disabled = true;
-        try {
-          const res = await fetch(toAbsoluteUrl('delete-video'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ storedName: item.storedName })
-          });
-          if (!res.ok) throw new Error('delete failed');
-        } catch {
-          del.disabled = false;
-          return;
-        }
-        if (item.storedName === state.storedName) {
-          state.storedName = null;
-          if (videoEditPreview) videoEditPreview.removeAttribute('src');
-        }
-        state.timelineClips = state.timelineClips.filter((name) => name !== item.storedName);
-        delete state.timelineClipTrims[item.storedName];
-        delete state.timelineClipSegments[item.storedName];
-        delete state.timelineClipOffsets[item.storedName];
-        await loadVideoHistory();
-        renderOutputControls();
-      });
-      actions.appendChild(del);
-
-      row.appendChild(thumb);
-      row.appendChild(meta);
-      row.appendChild(actions);
-      listEl.appendChild(row);
-    };
-
-    if (originals.length === 0) videoOriginalsList.textContent = vt('No uploads.', 'No uploads.');
-    else originals.forEach((item) => renderItem(item, videoOriginalsList, false));
-
-    if (processed.length === 0) {
-      const warn = document.createElement('div');
-      warn.className = 'video-list-empty-warning';
-      warn.textContent = vt('Results are empty for now.', 'Results are empty for now.');
-      const refreshBtn = document.createElement('button');
-      refreshBtn.type = 'button';
-      refreshBtn.className = 'btn small';
-      refreshBtn.setAttribute('aria-label', vt('refreshResultsList', 'Refresh results list'));
-      refreshBtn.textContent = vt('refresh', 'Refresh');
-      refreshBtn.addEventListener('click', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        loadVideoHistory();
-      });
-      warn.appendChild(refreshBtn);
-      videoProcessedList.appendChild(warn);
-    }
-    else processed.forEach((item) => renderItem(item, videoProcessedList, true));
+    if (!busy()) showPlan(exportPlan);
   }
 
   function closeTimelineAddMenu() {
-    if (videoTimelineAddMenu) videoTimelineAddMenu.hidden = true;
+    videoTimelineAddMenu.hidden = true;
+    videoTimelineAddBtn.setAttribute('aria-expanded', 'false');
+    clearList(videoTimelineAddMenu);
   }
 
   function positionTimelineAddMenu() {
@@ -1096,15 +1113,14 @@
     const btnRect = videoTimelineAddBtn.getBoundingClientRect();
     const vw = document.documentElement ? document.documentElement.clientWidth : window.innerWidth;
     const vh = document.documentElement ? document.documentElement.clientHeight : window.innerHeight;
-    const menuWidth = Math.min(320, Math.max(220, Math.floor(vw * 0.74)));
+    const menuWidth = videoTimelineAddMenu.offsetWidth;
     const margin = 10;
     let left = btnRect.right - menuWidth;
     left = clamp(left, margin, Math.max(margin, vw - menuWidth - margin));
     const topBelow = btnRect.bottom + 8;
-    const estimatedHeight = 280;
-    const top = topBelow + estimatedHeight <= vh - margin
-      ? topBelow
-      : Math.max(margin, btnRect.top - estimatedHeight - 8);
+    const menuHeight = videoTimelineAddMenu.offsetHeight;
+    const preferred = topBelow + menuHeight <= vh - margin ? topBelow : btnRect.top - menuHeight - 8;
+    const top = clamp(preferred, margin, Math.max(margin, vh - menuHeight - margin));
     videoTimelineAddMenu.style.left = `${Math.round(left)}px`;
     videoTimelineAddMenu.style.top = `${Math.round(top)}px`;
   }
@@ -1113,649 +1129,622 @@
     if (!videoTimelineAddMenu) return;
     renderTimelineAddMenu();
     videoTimelineAddMenu.hidden = false;
+    videoTimelineAddBtn.setAttribute('aria-expanded', 'true');
     positionTimelineAddMenu();
+    videoTimelineAddMenu.querySelector('button:enabled')?.focus({ preventScroll: true });
   }
 
-  function removeTimelineClip(storedName) {
-    saveActiveClipTrim();
-    const idx = state.timelineClips.findIndex((name) => name === storedName);
-    if (idx < 0) return;
-    state.timelineClips.splice(idx, 1);
-    delete state.timelineClipTrims[storedName];
-    delete state.timelineClipSegments[storedName];
-    delete state.timelineClipOffsets[storedName];
-    if (state.timelineClips.length === 0 && state.storedName === storedName) {
-      state.storedName = null;
-      if (videoEditPreview) videoEditPreview.removeAttribute('src');
+  function selectLibraryRow() {
+    for (const row of videoEditModal.querySelectorAll('.video-list-item')) {
+      row.classList.toggle('is-active', row.dataset.name === state.item?.storedName);
     }
-    renderTimelineClipControls();
-    renderVideoLists();
-    renderOutputControls();
-  }
-
-  function seedTimelineWithCurrentVideo() {
-    if (state.timelineClips.length > 0) return;
-    const currentStoredName = state.storedName;
-    if (!currentStoredName || isInTimeline(currentStoredName)) return;
-    const currentItem = findOriginalByStoredName(currentStoredName);
-    if (!currentItem) return;
-    const duration = Number(currentItem.durationSeconds) || getClipDuration(currentStoredName) || 0;
-    const active = state.segments[state.activeSegmentIndex] || state.segments[0];
-    const start = active ? clamp(active.start, 0, duration) : 0;
-    const endRaw = active ? clamp(active.end, 0, duration) : duration;
-    const end = endRaw - start >= 0.05 ? endRaw : duration;
-    state.timelineClips.push(currentStoredName);
-    setStoredClipSegments(currentStoredName, [{ start, end }], duration);
-    setStoredClipOffset(currentStoredName, state.verticalOffsetPx, 'episod');
-    setStoredClipOffset(currentStoredName, state.verticalOffsetPx, 'vidcov');
-  }
-
-  function addTimelineClip(storedName) {
-    if (!storedName || isInTimeline(storedName)) return;
-    const item = findOriginalByStoredName(storedName);
-    if (!item) return;
-    seedTimelineWithCurrentVideo();
-    state.timelineClips.push(storedName);
-    const duration = Number(item.durationSeconds) || 0;
-    setStoredClipSegments(storedName, [{ start: 0, end: duration > 0 ? duration : 0 }], duration);
-    setStoredClipOffset(storedName, 0, 'episod');
-    setStoredClipOffset(storedName, 0, 'vidcov');
-    if (state.timelineClips.length === 1 || !state.storedName) {
-      saveActiveClipTrim();
-      state.storedName = item.storedName;
-      if (videoEditPreview && item.relativePath) {
-        const url = withCacheBust ? withCacheBust(item.relativePath, item.storedName) : item.relativePath;
-        videoEditPreview.src = url;
-        timelinePreviewState.dirty = true;
-      }
+    for (const node of videoTimelineClips.children) {
+      node.classList.toggle('is-active', !!displayClip() && node.dataset.name === state.item?.storedName);
     }
+  }
+
+  function revealPreview() {
+    videoPreviewStage.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function selectPreview(item, view, time = null, play = false) {
+    if (view !== 'montage') {
+      montage = null;
+      scrubResume = null;
+    }
+    const version = ++previewVersion;
+    playIntent++;
+    videoEditPreview.pause();
+    state.item = item ?? null;
+    state.view = item ? view : 'empty';
+    const selected = displayClip();
+    pendingSeek = item ? { time: time ?? selected?.segments[selected.active].start ?? 0, play } : null;
+    videoPlayToggle.textContent = play ? '⏸' : '▶';
+    state.duration = 0;
+    state.timelineStartSec = 0;
+    state.timelineZoom = 1;
+    timelineDrag = null;
+    stopFilmstrip();
+    videoEditPreview.onloadedmetadata = () => {
+      if (version !== previewVersion || !item) return;
+      state.duration = item.durationSeconds || videoEditPreview.duration;
+      const clip = displayClip();
+      if (clip && !clipDuration(clip)) clip.segments = [{ start: 0, end: state.duration }];
+      const target = pendingSeek;
+      pendingSeek = null;
+      videoEditPreview.onloadedmetadata = null;
+      videoEditPreview.currentTime = clamp(target.time, 0, state.duration);
+      renderAll();
+      if (target.play && montage) playPreview();
+    };
+    if (item) videoEditPreview.src = toAbsoluteUrl(item.relativePath);
+    else {
+      videoEditPreview.removeAttribute('src');
+      videoEditPreview.load();
+    }
+    renderAll();
+    selectLibraryRow();
+    if (item && view !== 'montage') revealPreview();
+  }
+
+  function viewItem(item) {
+    if (item.kind === 'processed') return selectPreview(item, 'result');
+    if (!clips.size) return addTimelineClip(item.storedName);
+    const included = clips.has(item.storedName);
+    selectPreview(item, included ? 'clip' : 'library');
+    if (!busy()) setStatus(vt(included ? 'Правки применяются к выбранному клипу' : 'Только просмотр. Состав монтажа не изменился.'), 0);
+  }
+
+  function returnToEdit() {
+    if (montage) {
+      displayClip().active = montage.parts[montage.index].index;
+      exitMontage();
+      revealPreview();
+      return;
+    }
+    const name = clips.has(state.item?.storedName) ? state.item.storedName : clips.keys().next().value;
+    selectPreview(findOriginalByStoredName(name), 'clip', state.view === 'source' ? videoEditPreview.currentTime : null);
+  }
+
+  function addTimelineClip(name) {
+    const item = findOriginalByStoredName(name);
+    if (!item || clips.has(name) || busy()) return;
+    clips.set(name, createClip(item.durationSeconds));
     closeTimelineAddMenu();
-    renderTimelineClipControls();
-    renderVideoLists();
-    renderOutputControls();
+    selectPreview(item, 'clip');
+    setStatus(vt('Клип добавлен в монтаж'), 0);
+  }
+
+  function removeTimelineClip(name) {
+    if (busy() || montage) return;
+    const index = Array.from(clips.keys()).indexOf(name);
+    if (!clips.delete(name)) return;
+    if (state.item?.storedName === name) {
+      const next = Array.from(clips.keys())[Math.min(index, clips.size - 1)];
+      selectPreview(findOriginalByStoredName(next), 'clip');
+    } else renderAll();
+  }
+
+  function updateClipLabels() {
+    for (const node of videoTimelineClips.children) {
+      const clip = clips.get(node.dataset.name);
+      if (clip) node.querySelector('.timeline-clip-duration').textContent = formatTime(clipDuration(clip));
+    }
+  }
+
+  // Decode each visible thumbnail once. Reuse it in the library, the timeline and the picker.
+  const thumbnails = new Map();
+  const thumbObserver = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      thumbObserver.unobserve(target);
+      const path = target.dataset.path;
+      if (!thumbnails.has(path)) thumbnails.set(path, loadThumbnail(path));
+      thumbnails.get(path).then(url => {
+        if (url && target.isConnected) target.src = url;
+      });
+    }
+  });
+
+  function loadThumbnail(path) {
+    return new Promise(resolve => {
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      const done = url => {
+        window.clearTimeout(timeout);
+        video.onerror = video.onloadedmetadata = video.onseeked = null;
+        video.removeAttribute('src');
+        video.load();
+        resolve(url);
+      };
+      const timeout = window.setTimeout(() => done(null), 12000);
+      video.onerror = () => done(null);
+      video.onloadedmetadata = () => { video.currentTime = Math.min(0.2, video.duration / 2); };
+      video.onseeked = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 144;
+        canvas.height = 84;
+        const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+        const w = video.videoWidth * scale;
+        const h = video.videoHeight * scale;
+        canvas.getContext('2d').drawImage(video, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+        done(canvas.toDataURL('image/jpeg', 0.8));
+      };
+      video.src = toAbsoluteUrl(path);
+    });
+  }
+
+  function thumbnail(item) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.className = 'video-thumb-media';
+    img.dataset.path = item.relativePath;
+    thumbObserver.observe(img);
+    return img;
+  }
+
+  function clearList(list) {
+    list.querySelectorAll('[data-path]').forEach(img => thumbObserver.unobserve(img));
+    list.replaceChildren();
   }
 
   function renderTimelineAddMenu() {
-    if (!videoTimelineAddMenu) return;
-    videoTimelineAddMenu.textContent = '';
-    if (originals.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'timeline-add-empty';
-      empty.textContent = vt('uploadVideoToAddClips', 'Upload a video to add clips');
-      videoTimelineAddMenu.appendChild(empty);
-      return;
-    }
-    originals.forEach((item) => {
+    clearList(videoTimelineAddMenu);
+    if (!originals.length) videoTimelineAddMenu.textContent = vt('Сначала загрузите видео');
+    for (const item of originals) {
       const option = document.createElement('button');
       option.type = 'button';
       option.className = 'timeline-add-item';
-      option.setAttribute('aria-label', `${vt('addClip', 'Add clip')} ${item.originalName || item.storedName || ''}`);
-      const used = isInTimeline(item.storedName);
-      if (used) {
-        option.classList.add('is-used');
-        option.disabled = true;
-      }
+      option.disabled = clips.has(item.storedName);
+      option.classList.toggle('is-used', option.disabled);
       const thumb = document.createElement('div');
       thumb.className = 'timeline-add-item-thumb';
-      if (item.relativePath) {
-        const videoThumb = document.createElement('video');
-        videoThumb.muted = true;
-        videoThumb.preload = 'metadata';
-        videoThumb.src = toAbsoluteUrl(item.relativePath);
-        videoThumb.playsInline = true;
-        thumb.appendChild(videoThumb);
-      }
-      const duration = document.createElement('div');
-      duration.className = 'timeline-add-item-duration';
-      duration.textContent = formatDurationCompact(item.durationSeconds);
-      option.appendChild(thumb);
-      option.appendChild(duration);
+      thumb.appendChild(thumbnail(item));
+      const info = document.createElement('span');
+      info.textContent = `${item.originalName} · ${formatTime(item.durationSeconds)}`;
+      option.append(thumb, info);
       option.addEventListener('click', () => addTimelineClip(item.storedName));
       videoTimelineAddMenu.appendChild(option);
-    });
-    positionTimelineAddMenu();
+    }
   }
 
   function renderTimelineClipControls() {
-    if (!videoTimelineClips) return;
-    videoTimelineClips.textContent = '';
-    state.timelineClips.forEach((storedName) => {
-      const item = findOriginalByStoredName(storedName);
-      if (!item) return;
-      const node = document.createElement('div');
-      node.className = 'timeline-clip-item';
-      if (state.storedName === storedName) node.classList.add('is-active');
-
-      if (item.relativePath) {
-        const clipVideo = document.createElement('video');
-        clipVideo.muted = true;
-        clipVideo.preload = 'metadata';
-        clipVideo.src = toAbsoluteUrl(item.relativePath);
-        clipVideo.playsInline = true;
-        node.appendChild(clipVideo);
+    const existing = Array.from(videoTimelineClips.children);
+    if (existing.length !== clips.size || existing.some((node, i) => node.dataset.name !== Array.from(clips.keys())[i])) {
+      clearList(videoTimelineClips);
+      for (const name of clips.keys()) {
+        const item = findOriginalByStoredName(name);
+        if (!item) continue;
+        const node = document.createElement('div');
+        node.className = 'timeline-clip-item';
+        node.dataset.name = name;
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'timeline-clip-open';
+        open.title = item.originalName;
+        open.setAttribute('aria-label', item.originalName);
+        const duration = document.createElement('span');
+        duration.className = 'timeline-clip-duration';
+        open.append(thumbnail(item), duration);
+        open.onclick = () => {
+          if (state.view !== 'clip' || state.item?.storedName !== name) viewItem(item);
+        };
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'timeline-clip-remove';
+        remove.setAttribute('aria-label', `${vt('Убрать из монтажа')} ${item.originalName}`);
+        remove.textContent = '×';
+        remove.onclick = () => removeTimelineClip(name);
+        node.append(open, remove);
+        videoTimelineClips.appendChild(node);
       }
-
-      const duration = document.createElement('span');
-      duration.className = 'timeline-clip-duration';
-      const clipTrim = getClipTrim(storedName);
-      const clipDuration = clipTrim ? Math.max(0, clipTrim.end - clipTrim.start) : item.durationSeconds;
-      duration.textContent = formatDurationCompact(clipDuration);
-      node.appendChild(duration);
-
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'timeline-clip-remove';
-      remove.setAttribute('aria-label', vt('removeClipFromTimeline', 'Remove clip from timeline'));
-      remove.textContent = '×';
-      remove.title = vt('removeClip', 'Remove clip');
-      remove.addEventListener('click', (event) => {
-        event.stopPropagation();
-        removeTimelineClip(storedName);
-      });
-      node.appendChild(remove);
-
-      node.addEventListener('click', () => {
-        saveActiveClipTrim();
-        state.storedName = item.storedName || state.storedName;
-        if (videoEditPreview && item.relativePath) {
-          const url = withCacheBust ? withCacheBust(item.relativePath, item.storedName) : item.relativePath;
-          videoEditPreview.src = url;
-          timelinePreviewState.dirty = true;
-        }
-      });
-      videoTimelineClips.appendChild(node);
-    });
-
-    renderTimelineAddMenu();
+    }
+    for (const remove of videoTimelineClips.querySelectorAll('.timeline-clip-remove')) remove.disabled = !!montage || busy();
+    updateClipLabels();
+    selectLibraryRow();
   }
 
+  async function deleteItem(item, button) {
+    if (!window.confirm(`${vt('Удалить видео безвозвратно?')} ${item.originalName}`)) return;
+    button.disabled = true;
+    const row = button.closest('.video-list-item');
+    row.querySelector('[role=alert]')?.remove();
+    const reportError = code => {
+      const notice = document.createElement('span');
+      notice.setAttribute('role', 'alert');
+      notice.textContent = vt(code);
+      row.appendChild(notice);
+      if (!busy()) setStatus(notice.textContent, 0);
+    };
+    try {
+      const response = await fetch(toAbsoluteUrl('delete-video'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storedName: item.storedName })
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) {
+        reportError(result?.code || 'video_delete_failed');
+        return;
+      }
+      if (montage && clips.has(item.storedName)) exitMontage();
+      if (item.kind !== 'processed') clips.delete(item.storedName);
+      if (state.item?.relativePath === item.relativePath) selectPreview(null, 'empty');
+      thumbnails.delete(item.relativePath);
+      await loadVideoHistory();
+      if (!busy()) setStatus(vt('Видео удалено'), 0);
+    } catch {
+      reportError('video_delete_failed');
+    } finally { button.disabled = false; }
+  }
+
+  function renderVideoLists() {
+    for (const [items, list] of [[originals, videoOriginalsList], [processed, videoProcessedList]]) {
+      clearList(list);
+      if (!items.length) list.textContent = vt(list === videoOriginalsList ? 'Загрузок пока нет' : 'Результатов пока нет');
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.dataset.name = item.storedName;
+        row.className = 'video-list-item';
+        row.classList.toggle('is-processed', item.kind === 'processed');
+        const thumb = document.createElement('div');
+        thumb.className = 'video-thumb';
+        thumb.appendChild(thumbnail(item));
+        const meta = document.createElement('button');
+        meta.type = 'button';
+        meta.className = 'video-list-meta';
+        const title = document.createElement('strong');
+        title.textContent = meta.title = item.originalName || item.storedName;
+        const details = document.createElement('span');
+        details.textContent = `${formatTime(item.durationSeconds)} · ${formatSizeMb(item.size)}`;
+        meta.append(title, details);
+        const actions = document.createElement('div');
+        actions.className = 'video-list-actions';
+        const link = document.createElement('a');
+        link.className = 'btn small';
+        link.textContent = '↓';
+        link.title = link.ariaLabel = vt('Скачать MP4');
+        link.href = toAbsoluteUrl(item.relativePath);
+        link.download = `${title.textContent.replace(/\.[^.]+$/, '')}.mp4`;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn small';
+        button.title = button.ariaLabel = vt('Удалить видео');
+        button.textContent = '×';
+        button.onclick = () => deleteItem(item, button);
+        actions.append(link, button);
+        row.onclick = event => {
+          if (!actions.contains(event.target)) viewItem(item);
+        };
+        row.append(thumb, meta, actions);
+        list.appendChild(row);
+      }
+    }
+    selectLibraryRow();
+  }
+
+  async function loadVideoHistory() {
+    if (videoEditModal.hidden) return;
+    const { signal } = modalPollingController;
+    const version = ++historyVersion;
+    try {
+      const response = await fetch(toAbsoluteUrl('video-history'), { cache: 'no-store', signal });
+      if (!response.ok) throw new Error();
+      const items = await response.json();
+      if (signal.aborted || version !== historyVersion) return;
+      originals = items.filter(item => item.kind !== 'processed');
+      processed = items.filter(item => item.kind === 'processed');
+      const available = new Set(items.map(item => item.relativePath));
+      for (const path of thumbnails.keys()) if (!available.has(path)) thumbnails.delete(path);
+      for (const name of clips.keys()) {
+        if (findOriginalByStoredName(name)) continue;
+        if (montage) exitMontage();
+        clips.delete(name);
+      }
+      if (state.item && !available.has(state.item.relativePath)) selectPreview(null, 'empty');
+      renderVideoLists();
+      renderAll();
+      return true;
+    } catch {
+      if (!signal.aborted && version === historyVersion) setStatus(vt('loadError'), 0);
+      return false;
+    }
+  }
+
+  function readPendingJob() {
+    try {
+      const job = JSON.parse(sessionStorage.getItem(jobKey));
+      if (['jobs', 'upload-jobs'].includes(job?.kind) && /^[0-9a-f-]{36}$/i.test(job.id)) return job;
+    } catch { /* Session storage may be disabled. */ }
+    return null;
+  }
+
+  function rememberJob(job) {
+    pendingJob = job;
+    try {
+      if (job) sessionStorage.setItem(jobKey, JSON.stringify(job));
+      else sessionStorage.removeItem(jobKey);
+    } catch { /* The in-memory job still survives closing the dialog. */ }
+  }
+
+  function jobUrl(job) {
+    return toAbsoluteUrl(`video/${job.kind}/${job.id}`);
+  }
+
+  async function pollJob(job) {
+    const { signal } = modalPollingController;
+    const upload = job.kind === 'upload-jobs';
+    let retries = 0;
+    while (!signal.aborted && job === pendingJob) {
+      let data;
+      try {
+        const response = await fetch(jobUrl(job), { cache: 'no-store', signal });
+        if (response.status === 404) data = { status: 'EXPIRED' };
+        else {
+          if (!response.ok) throw new Error();
+          data = await response.json();
+        }
+        retries = 0;
+      } catch {
+        if (signal.aborted) return;
+        setStatus(vt('Связь прервалась. Повторяем запрос…'), null, { indeterminate: true });
+        await waitForPollDelay(Math.min(15000, 1000 * 2 ** ++retries), signal).catch(() => {});
+        continue;
+      }
+      if (signal.aborted || job !== pendingJob) return;
+      const status = normalizeJobStatus(data.status);
+      if (data.plan) showPlan(data.plan);
+      if (status === 'RUNNING' || status === 'QUEUED') {
+        const pct = parseProgressPercent(data.progress);
+        const waiting = status === 'QUEUED';
+        const label = waiting ? vt('В очереди') : vt(upload ? 'videoNormalize' : 'videoProcessing');
+        const elapsed = (Date.now() - job.start) / 1000;
+        const eta = pct > 1 && pct < 100 ? ` · ≈ ${formatEta(elapsed * (100 - pct) / pct)} ${vt('etaLeft')}` : '';
+        setStatus(waiting || pct === null ? label : `${label} ${Math.floor(pct)}%${eta}`, pct, { indeterminate: waiting || !pct });
+        await waitForPollDelay(1000, signal).catch(() => {});
+        continue;
+      }
+
+      rememberJob(null);
+      if (status === 'SUCCEEDED') {
+        const loaded = await loadVideoHistory();
+        if (signal.aborted) return;
+        if (loaded && (previewVersion === job.version || !state.item)) {
+          const item = upload ? findOriginalByStoredName(data.storedName) :
+            processed.find(entry => entry.relativePath === data.relativeOutputPath);
+          if (item) viewItem(item);
+        }
+        setStatus(vt(!loaded ? 'Готово. Обновите список файлов.' : upload
+          ? state.view === 'library' ? 'Загружено в библиотеку. Монтаж не изменился.' : 'Видео загружено'
+          : 'Готово. Видео в списке результатов.'), 100);
+      } else {
+        const error = status === 'CANCELED' ? 'Задача отменена' : status === 'EXPIRED' ? 'Срок задания истёк' :
+          data.error || (upload ? 'video_normalization_failed' : 'video_processing_failed');
+        setStatus(vt(error), 0);
+        if (status === 'EXPIRED') await loadVideoHistory();
+      }
+      renderAll();
+      break;
+    }
+  }
+
+  async function submitJob(file) {
+    if (busy() || videoEditModal.hidden || (!file && videoEditSave.disabled)) return;
+    if (montage) exitMontage();
+    const version = previewVersion;
+    sending = true;
+    renderAll();
+    setStatus(vt(file ? 'videoUploading' : 'videoProcessing'), 0);
+    try {
+      let data;
+      if (file) {
+        const form = new FormData();
+        form.append('file', file);
+        const response = await uploadFormWithProgress('upload-video', form, pct =>
+          setStatus(`${vt('videoUploading')} ${Math.round(pct)}%`, pct));
+        if (!response.ok) throw new Error(vt(response.status === 413 ? 'Файл слишком большой' :
+          response.status === 429 ? 'Слишком много запросов. Повторите позже.' : 'videoUploadErrorPrefix'));
+        data = response.data;
+      } else {
+        const response = await fetch(toAbsoluteUrl('video-process'), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildRequest())
+        });
+        data = await response.json().catch(() => null);
+        if (data?.plan) showPlan(data.plan);
+        if (!response.ok) throw new Error(vt(data?.code || (response.status === 429 ?
+          'Слишком много запросов. Повторите позже.' : 'video_processing_failed')));
+      }
+      if (!data?.jobId) throw new Error(vt('Не получен номер задания'));
+      // Closing while the POST is in flight must not orphan the accepted job.
+      rememberJob({ id: data.jobId, kind: file ? 'upload-jobs' : 'jobs', version, start: Date.now() });
+      setStatus(vt('В очереди'), null, { indeterminate: true });
+      if (!videoEditModal.hidden) pollJob(pendingJob);
+    } catch (error) {
+      setStatus(error.message || vt('loadError'), 0);
+    } finally {
+      sending = false;
+      renderAll();
+    }
+  }
+
+  videoCancelJob.onclick = async () => {
+    const job = pendingJob;
+    if (!job) return;
+    videoCancelJob.disabled = true;
+    try {
+      const response = await fetch(`${jobUrl(job)}/cancel`, { method: 'POST' });
+      if (!response.ok && response.status !== 404) throw new Error();
+      if (pendingJob === job) setStatus(vt('Проверяем статус задания…'), 0);
+    } catch {
+      setStatus(vt('Не удалось отменить задачу. Повторите попытку.'), 0);
+    } finally { videoCancelJob.disabled = false; }
+  };
+
   function openModal() {
-    createModalPollingSignal();
+    if (!videoEditModal.hidden) return;
+    modalPollingController = new AbortController();
     videoEditModal.hidden = false;
-    setHint(vt('videoUploadHint', 'Upload a video and drag the segment boundaries on the timeline.'));
-    setStatus('Ready', 0);
-    loadVideoHistory();
-    loadOverlayTemplates();
+    setStatus(vt(pendingJob ? 'Проверяем статус задания…' : sending ? 'Отправка…' : 'Готово'), 0);
     closeTimelineAddMenu();
     renderAll();
+    loadVideoHistory();
+    loadOverlayTemplates();
+    if (pendingJob) pollJob(pendingJob);
   }
 
   function closeModal() {
-    abortModalPolling();
-    saveActiveClipTrim();
-    closeTimelineAddMenu();
+    if (videoEditModal.hidden) return;
+    playIntent++;
     videoEditModal.hidden = true;
-    if (videoEditPreview) videoEditPreview.pause();
+    modalPollingController?.abort();
+    window.clearTimeout(planTimer);
+    planController?.abort();
+    planController = null;
+    planKey = '';
+    if (montage) exitMontage();
+    stopFilmstrip();
+    closeTimelineAddMenu();
+    videoEditPreview.pause();
   }
 
-  function timelinePointerToTime(clientX) {
-    if (!videoTimelineStrip || !state.duration) return 0;
-    const rect = videoTimelineStrip.getBoundingClientRect();
-    const x = clamp(clientX - rect.left, 0, rect.width);
-    return timelineXToTime(x, rect.width);
-  }
-
-  function handleTimelinePointerDown(event) {
-    if (!videoTimelineStrip || !videoTimelineSegments) return;
-    if (event.target && event.target.closest && event.target.closest('.timeline-strip-add')) return;
-    if (event.button === 1 || event.altKey) {
-      const startX = event.clientX;
-      const startTimelineStart = state.timelineStartSec;
-      const rect = videoTimelineStrip.getBoundingClientRect();
-      const windowDur = getTimelineWindowDurationSec();
-      const move = (moveEvent) => {
-        const dx = moveEvent.clientX - startX;
-        const secPerPx = rect.width > 0 ? (windowDur / rect.width) : 0;
-        state.timelineStartSec = startTimelineStart - dx * secPerPx;
-        clampTimelineStart();
-        renderTimeline();
-      };
-      const stop = () => {
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', stop);
-      };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', stop, { once: true });
-      event.preventDefault();
-      return;
-    }
-
-    const selection = event.target.closest('.timeline-selection');
-    const index = selection ? Number(selection.dataset.index) : -1;
-    if (index >= 0) state.activeSegmentIndex = index;
-
-    if (event.target.dataset && event.target.dataset.handle && index >= 0) {
-      timelineDrag = { type: event.target.dataset.handle, index };
-    } else if (selection && index >= 0) {
-      const clickTime = timelinePointerToTime(event.clientX);
-      timelineDrag = {
-        type: 'range',
-        index,
-        offset: clickTime - state.segments[index].start,
-        length: state.segments[index].end - state.segments[index].start
-      };
-    } else {
-      timelineDrag = { type: 'playhead' };
-    }
-
-    handleTimelinePointerMove(event);
-    window.addEventListener('pointermove', handleTimelinePointerMove);
-    window.addEventListener('pointerup', handleTimelinePointerUp);
-  }
-
-  function handleTimelineWheel(event) {
-    if (!state.duration || !videoTimelineStrip) return;
-    event.preventDefault();
-    const rect = videoTimelineStrip.getBoundingClientRect();
-    const x = clamp(event.clientX - rect.left, 0, rect.width);
-    const anchor = timelineXToTime(x, rect.width);
-    if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-      const windowDur = getTimelineWindowDurationSec();
-      const shiftSec = (windowDur * (event.deltaX || event.deltaY)) / Math.max(1, rect.width);
-      panTimelineBy(shiftSec);
-    } else {
-      const factor = event.deltaY > 0 ? 1 / 1.18 : 1.18;
-      setTimelineZoom((state.timelineZoom || 1) * factor, anchor);
-    }
-    renderTimeline();
-  }
-
-  function handleTimelinePointerMove(event) {
-    if (!timelineDrag) return;
-    const time = timelinePointerToTime(event.clientX);
-    const minGap = 0.1;
-
-    if (timelineDrag.type === 'playhead') {
-      if (videoEditPreview) videoEditPreview.currentTime = time;
-      renderPlayhead();
-      return;
-    }
-
-    const seg = state.segments[timelineDrag.index];
-    if (!seg) return;
-
-    if (timelineDrag.type === 'start') {
-      seg.start = clamp(time, 0, seg.end - minGap);
-    } else if (timelineDrag.type === 'end') {
-      seg.end = clamp(time, seg.start + minGap, state.duration);
-    } else if (timelineDrag.type === 'range') {
-      const start = clamp(time - timelineDrag.offset, 0, state.duration - timelineDrag.length);
-      seg.start = start;
-      seg.end = start + timelineDrag.length;
-    }
-
-    normalizeSegments();
-    if (videoEditPreview && Number.isFinite(time)) {
-      videoEditPreview.currentTime = clamp(time, 0, state.duration || 0);
-      renderPlayhead();
-    }
-    renderTimeline();
-  }
-
-  function handleTimelinePointerUp() {
-    saveActiveClipTrim();
-    renderTimelineClipControls();
-    timelineDrag = null;
-    window.removeEventListener('pointermove', handleTimelinePointerMove);
-    window.removeEventListener('pointerup', handleTimelinePointerUp);
-  }
-
-  function setOverviewCenterByClientX(clientX) {
-    if (!videoTimelineOverview || !state.duration) return;
-    const rect = videoTimelineOverview.getBoundingClientRect();
-    if (!rect.width) return;
-    const x = clamp(clientX - rect.left, 0, rect.width);
-    const centerSec = (x / rect.width) * state.duration;
-    const half = getTimelineWindowDurationSec() / 2;
-    state.timelineStartSec = centerSec - half;
-    clampTimelineStart();
-    renderTimeline();
-  }
-
-  function handleVerticalDrag(event) {
-    if (!verticalDrag) return;
-    const delta = event.clientY - verticalDrag.startY;
-    const maxOffset = getMaxVerticalOffsetPx();
-    state.verticalOffsetPx = clamp(verticalDrag.startOffset + delta, -maxOffset, maxOffset);
-    renderPlaybackState();
-    renderCropRect();
-  }
-
-  function stopVerticalDrag() {
-    verticalDrag = null;
-    if (videoPreviewStage) videoPreviewStage.classList.remove('is-dragging');
-    window.removeEventListener('pointermove', handleVerticalDrag);
-  }
-
-  function addSegment() {
-    const duration = state.duration || 0;
-    if (!duration) return;
-    const maxSegments = 20;
-    if (state.segments.length >= maxSegments) return;
-    normalizeSegments();
-
-    const minGap = 0.1;
-    const separation = 0.12; // must stay above normalize merge threshold (0.05)
-    let bestGap = null;
-    let prevEnd = 0;
-    for (const seg of state.segments) {
-      const gap = seg.start - prevEnd;
-      if (gap >= minGap && (!bestGap || gap > bestGap.length)) {
-        bestGap = { start: prevEnd, end: seg.start, length: gap };
-      }
-      prevEnd = seg.end;
-    }
-    const tailGap = duration - prevEnd;
-    if (tailGap >= minGap && (!bestGap || tailGap > bestGap.length)) {
-      bestGap = { start: prevEnd, end: duration, length: tailGap };
-    }
-
-    if (bestGap) {
-      const len = Math.min(5, Math.max(0.5, bestGap.length - separation * 2));
-      const start = clamp(bestGap.start + separation, 0, Math.max(0, bestGap.end - separation - len));
-      state.segments.push({ start, end: start + len });
-      state.activeSegmentIndex = state.segments.length - 1;
-    } else {
-      const active = state.segments[state.activeSegmentIndex] || { start: 0, end: duration };
-      const activeLen = active.end - active.start;
-      if (activeLen < 0.4) return;
-      const splitPoint = active.start + activeLen / 2;
-      const leftEnd = Math.max(active.start + 0.1, splitPoint - separation);
-      const rightStart = Math.min(active.end - 0.1, splitPoint + separation);
-      if (rightStart - leftEnd < minGap) return;
-      const oldEnd = active.end;
-      active.end = leftEnd;
-      state.segments.splice(state.activeSegmentIndex + 1, 0, { start: rightStart, end: oldEnd });
-      state.activeSegmentIndex = state.activeSegmentIndex + 1;
-    }
-
-    normalizeSegments();
-    saveActiveClipTrim();
-    renderTimeline();
+  videoEditToolBtn.onclick = openModal;
+  videoEditCloseBtn.onclick = closeModal;
+  videoEditModal.addEventListener('click', event => { if (event.target.dataset.close) closeModal(); });
+  for (const btn of toolButtons) btn.onclick = () => {
+    state.tool = btn.dataset.tool;
     renderToolState();
-  }
-
-  function removeSegment() {
-    if (state.segments.length <= 1) return;
-    state.segments.splice(state.activeSegmentIndex, 1);
-    state.activeSegmentIndex = clamp(state.activeSegmentIndex, 0, state.segments.length - 1);
-    normalizeSegments();
-    saveActiveClipTrim();
-    renderTimeline();
-    renderToolState();
-  }
-
-  function applyCropRatio(rawRatio) {
-    const ratio = String(rawRatio || '').trim();
-    const parts = ratio.split(':');
-    if (parts.length !== 2) return;
-    const rw = Number(parts[0]);
-    const rh = Number(parts[1]);
-    if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) return;
-
-    const target = rw / rh;
-    const stageRect = videoPreviewStage ? videoPreviewStage.getBoundingClientRect() : null;
-    const baseAspect = stageRect && stageRect.width > 0 && stageRect.height > 0
-      ? (stageRect.width / stageRect.height)
-      : (16 / 9);
-
-    let w;
-    let h;
-    if (target > baseAspect) {
-      w = 1;
-      h = baseAspect / target;
-    } else {
-      h = 1;
-      w = target / baseAspect;
+    revealPreview();
+  };
+  videoSplitSegment.onclick = () => editSegments('split');
+  videoAddSegment.onclick = () => editSegments('add');
+  videoRemoveSegment.onclick = () => editSegments('remove');
+  videoResetBtn.onclick = () => resetEdits(true);
+  videoResetClip.onclick = () => resetEdits(false);
+  videoShowSource.onclick = () => selectPreview(state.item, 'source', videoEditPreview.currentTime);
+  videoReturnToEdit.onclick = returnToEdit;
+  videoAddPreview.onclick = () => addTimelineClip(state.item.storedName);
+  videoPlayMontage.onclick = () => startMontage(true);
+  videoPlayToggle.onclick = () => {
+    if (wantsPlayback()) {
+      playIntent++;
+      videoEditPreview.pause();
+      videoPlayToggle.textContent = '▶';
     }
-    w = clamp(w, 0.1, 1);
-    h = clamp(h, 0.1, 1);
-
-    const cx = state.crop.x + state.crop.w / 2;
-    const cy = state.crop.y + state.crop.h / 2;
-    const x = clamp(cx - w / 2, 0, 1 - w);
-    const y = clamp(cy - h / 2, 0, 1 - h);
-
-    state.crop = { x, y, w, h };
-    state.cropRatio = ratio;
-    state.verticalOffsetPx = clamp(state.verticalOffsetPx, -getMaxVerticalOffsetPx(), getMaxVerticalOffsetPx());
-    renderCropRect();
-    renderPlaybackState();
-    renderToolState();
+    else if (isEditing()) startMontage(false);
+    else playPreview();
+  };
+  function scrubMontage(commit) {
+    if (!montage) return;
+    if (scrubResume == null) scrubResume = wantsPlayback();
+    playIntent++;
+    videoEditPreview.pause();
+    const position = videoMontageScrub.valueAsNumber;
+    const index = montage.parts.findLastIndex(part => position >= part.at);
+    const part = montage.parts[index];
+    const play = commit && scrubResume;
+    if (commit) scrubResume = null;
+    playPart(index, clamp(part.start + (position - part.at) * part.speed, part.start, part.end), play);
   }
-
-  function resetAllEdits() {
-    const duration = state.duration || 0;
-    state.segments = [{ start: 0, end: duration }];
-    state.activeSegmentIndex = 0;
-    state.trim = { start: 0, end: duration };
-    state.crop = { x: 0, y: 0, w: 1, h: 1 };
-    state.cropRatio = null;
-    state.verticalOffsetPx = 0;
-    state.rotateDeg = 0;
-    state.flipH = false;
-    state.flipV = false;
-    state.speed = 1;
-    state.muteAudio = false;
-    state.outputMode = 'episod';
-    state.targetSizeMb = 10;
-    state.selectedSizeLimit = '10mb';
-    state.tool = 'trim';
-    state.timelineZoom = 1;
-    state.timelineStartSec = 0;
-    if (state.storedName && isInTimeline(state.storedName)) {
-      setStoredClipSegments(state.storedName, [{ start: 0, end: duration }], duration);
-      setStoredClipOffset(state.storedName, 0, 'episod');
-      setStoredClipOffset(state.storedName, 0, 'vidcov');
-    }
-    
-    // Update UI elements
-    if (videoSpeedRange) videoSpeedRange.value = '1';
-    if (videoMuteAudio) videoMuteAudio.checked = false;
-    
-    // Re-render everything
-    renderToolState();
-    renderPlaybackState();
-    renderCropRect();
-    renderTimeline();
-    renderTimelineClipControls();
-    renderOutputControls();
-    
-    setHint(vt('allChangesReset', 'All changes were reset. Start again.'));
-  }
-
-  function handleCropPointerDown(event) {
-    if (!videoCropRect || state.tool !== 'crop') return;
-    const handle = event.target.dataset && event.target.dataset.handle;
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const startState = { ...state.crop };
-    const bounds = videoEditPreview.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-
-    const move = (moveEvent) => {
-      const dx = (moveEvent.clientX - startX) / bounds.width;
-      const dy = (moveEvent.clientY - startY) / bounds.height;
-      if (!handle) {
-        state.crop.x = clamp(startState.x + dx, 0, 1 - startState.w);
-        state.crop.y = clamp(startState.y + dy, 0, 1 - startState.h);
-      } else {
-        let nextX = startState.x;
-        let nextY = startState.y;
-        let nextW = startState.w;
-        let nextH = startState.h;
-        if (handle.includes('r')) nextW = clamp(startState.w + dx, 0.1, 1 - startState.x);
-        if (handle.includes('l')) {
-          nextX = clamp(startState.x + dx, 0, startState.x + startState.w - 0.1);
-          nextW = startState.w - (nextX - startState.x);
-        }
-        if (handle.includes('b')) nextH = clamp(startState.h + dy, 0.1, 1 - startState.y);
-        if (handle.includes('t')) {
-          nextY = clamp(startState.y + dy, 0, startState.y + startState.h - 0.1);
-          nextH = startState.h - (nextY - startState.y);
-        }
-        state.crop = { x: nextX, y: nextY, w: nextW, h: nextH };
-      }
-      state.cropRatio = null;
-      renderCropRect();
-    };
-
-    const stop = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', stop);
-    };
-
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', stop);
-  }
-
-  if (videoEditToolBtn) videoEditToolBtn.addEventListener('click', (e) => { e.preventDefault(); openModal(); });
-  if (videoEditCloseBtn) videoEditCloseBtn.addEventListener('click', closeModal);
-  if (videoEditCancelBtn) videoEditCancelBtn.addEventListener('click', closeModal);
-  if (videoEditModal) videoEditModal.addEventListener('click', (e) => {
-    const t = e.target;
-    if (t && t.dataset && t.dataset.close) closeModal();
+  videoMontageScrub.oninput = () => scrubMontage(false);
+  videoMontageScrub.onchange = () => scrubMontage(true);
+  videoMontageScrub.onpointercancel = () => scrubMontage(true);
+  videoEditPreview.addEventListener('play', () => {
+    videoPlayToggle.textContent = '⏸';
+    tick();
+  });
+  videoEditPreview.addEventListener('pause', () => {
+    videoPlayToggle.textContent = '▶';
+    audioPreview?.media.pause();
+    window.cancelAnimationFrame(playbackFrame);
+  });
+  videoEditPreview.addEventListener('timeupdate', () => {
+    advancePlayback();
+    renderPlayhead();
+    syncAudio();
+  });
+  videoEditPreview.addEventListener('ended', advancePlayback);
+  videoEditPreview.addEventListener('playing', syncAudio);
+  videoEditPreview.addEventListener('seeked', syncAudio);
+  for (const type of ['waiting', 'seeking']) videoEditPreview.addEventListener(type, () => audioPreview?.media.pause());
+  videoEditPreview.addEventListener('error', () => {
+    if (!state.item || videoEditModal.hidden) return;
+    exitMontage();
+    setStatus(vt('Не удалось воспроизвести видео'), 0);
   });
 
-  toolButtons.forEach((btn) => btn.addEventListener('click', () => { state.tool = btn.dataset.tool; renderToolState(); }));
-  if (videoAddSegment) videoAddSegment.addEventListener('click', addSegment);
-  if (videoRemoveSegment) videoRemoveSegment.addEventListener('click', removeSegment);
-  const toggleTimelineAddMenu = (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (!videoTimelineAddMenu) return;
+  videoPreviewStage.addEventListener('pointerdown', dragFrame);
+  videoCropZoom.oninput = () => changeClip(clip => { clip[state.outputMode].zoom = videoCropZoom.valueAsNumber; });
+  byId('videoFrameReset').onclick = () => changeClip(clip => { clip[state.outputMode] = defaultFrame(); });
+  for (const btn of cropRatioButtons) btn.onclick = () => changeClip(() => {
+    const [w, h] = btn.dataset.cropRatio.split(':').map(Number);
+    state.aspect = w / h;
+  });
+  videoRotateCw.onclick = () => changeClip(clip => { clip.rotateDeg = (clip.rotateDeg + 90) % 360; });
+  videoRotateCcw.onclick = () => changeClip(clip => { clip.rotateDeg = (clip.rotateDeg + 270) % 360; });
+  videoRotateReset.onclick = () => changeClip(clip => { clip.rotateDeg = 0; });
+  videoSpeedRange.oninput = () => changeClip(clip => { clip.speed = videoSpeedRange.valueAsNumber; });
+  videoFlipH.onclick = () => changeClip(clip => { clip.flipH = !clip.flipH; });
+  videoFlipV.onclick = () => changeClip(clip => { clip.flipV = !clip.flipV; });
+  videoFlipReset.onclick = () => changeClip(clip => { clip.flipH = clip.flipV = false; });
+  videoAudioTrack.onchange = () => changeClip(clip => { clip.audioTrack = Number(videoAudioTrack.value); });
+  videoMuteAudio.onchange = () => changeClip(() => { state.muteAudio = videoMuteAudio.checked; });
+  videoModeVidcov.onclick = () => changeClip(() => {
+    state.outputMode = state.outputMode === 'vidcov' ? 'episod' : 'vidcov';
+  });
+  for (const btn of sizeLimitButtons) btn.onclick = () => changeClip(() => {
+    state.outputMode = 'episod';
+    state.targetSizeMb = parseFloat(btn.dataset.sizeLimit);
+  });
+
+  videoTimelineAddBtn.onclick = () => {
     if (videoTimelineAddMenu.hidden) openTimelineAddMenu();
     else closeTimelineAddMenu();
   };
-  if (videoTimelineAddBtn) {
-    videoTimelineAddBtn.addEventListener('pointerdown', toggleTimelineAddMenu);
-    videoTimelineAddBtn.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-    });
-  }
-  if (videoTimelineAddMenu) {
-    videoTimelineAddMenu.addEventListener('pointerdown', (event) => event.stopPropagation());
-    videoTimelineAddMenu.addEventListener('click', (event) => event.stopPropagation());
-  }
-  document.addEventListener('pointerdown', (event) => {
-    if (!videoTimelineAddMenu || videoTimelineAddMenu.hidden) return;
-    const target = event.target;
-    if (!(target instanceof Node)) return;
-    if (videoTimelineAddMenu.contains(target)) return;
-    if (videoTimelineAddBtn && videoTimelineAddBtn.contains(target)) return;
-    closeTimelineAddMenu();
+  document.addEventListener('pointerdown', event => {
+    if (!videoTimelineAddMenu.hidden && !videoTimelineAddMenu.contains(event.target) &&
+        !videoTimelineAddBtn.contains(event.target)) closeTimelineAddMenu();
   });
   window.addEventListener('resize', positionTimelineAddMenu);
-
-  if (videoRotateCw) videoRotateCw.addEventListener('click', () => { state.rotateDeg = (state.rotateDeg + 90) % 360; renderPlaybackState(); });
-  if (videoRotateCcw) videoRotateCcw.addEventListener('click', () => { state.rotateDeg = (state.rotateDeg - 90 + 360) % 360; renderPlaybackState(); });
-  if (videoRotateReset) videoRotateReset.addEventListener('click', () => { state.rotateDeg = 0; renderPlaybackState(); });
-  if (videoSpeedRange) videoSpeedRange.addEventListener('input', () => {
-    state.speed = Number(videoSpeedRange.value);
+  videoEditModal.addEventListener('scroll', positionTimelineAddMenu, true);
+  new ResizeObserver(() => {
+    if (videoEditModal.hidden) return;
     renderPlaybackState();
-  });
-  if (videoFlipH) videoFlipH.addEventListener('click', () => {
-    state.flipH = !state.flipH;
-    renderPlaybackState();
-  });
-  if (videoFlipV) videoFlipV.addEventListener('click', () => {
-    state.flipV = !state.flipV;
-    renderPlaybackState();
-  });
-  if (videoFlipReset) videoFlipReset.addEventListener('click', () => {
-    state.flipH = false;
-    state.flipV = false;
-    renderPlaybackState();
-  });
-  if (videoPreviewStage) {
-    videoPreviewStage.addEventListener('pointerdown', (event) => {
-      if (event.target && event.target.closest && event.target.closest('.video-crop-rect')) return;
-      if (!videoEditPreview || !videoEditPreview.videoWidth || !videoEditPreview.videoHeight) return;
-      verticalDrag = { startY: event.clientY, startOffset: state.verticalOffsetPx };
-      videoPreviewStage.classList.add('is-dragging');
+    renderTimeline();
+  }).observe(videoPreviewStage.parentElement);
+  window.addEventListener('keydown', event => {
+    if (videoEditModal.hidden) return;
+    if (event.key === 'Escape' && !videoTimelineAddMenu.hidden) {
       event.preventDefault();
-      window.addEventListener('pointermove', handleVerticalDrag);
-      window.addEventListener('pointerup', stopVerticalDrag, { once: true });
-    });
-  }
-  if (cropRatioButtons.length > 0) {
-    cropRatioButtons.forEach((btn) => {
-      btn.addEventListener('click', () => applyCropRatio(btn.dataset.cropRatio || ''));
-    });
-  }
-
-  if (videoMuteAudio) videoMuteAudio.addEventListener('change', () => {
-    if (state.outputMode === 'vidcov' && !videoMuteAudio.checked) {
-      videoMuteAudio.checked = true;
+      event.stopPropagation();
+      closeTimelineAddMenu();
+      videoTimelineAddBtn.focus();
+      return;
     }
-    state.muteAudio = videoMuteAudio.checked;
-    renderOutputControls();
+    if (!isEditing() || busy() || timelineDrag || !event.altKey ||
+      !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    const clip = displayClip();
+    const step = (event.key === 'ArrowLeft' ? -1 : 1) * (event.ctrlKey ? 1 : 0.1);
+    const edge = event.shiftKey ? 'end' : 'start';
+    clip.segments[clip.active] = adjustSegment(clip.segments, clip.active, edge, step, state.duration);
+    videoEditPreview.currentTime = clip.segments[clip.active][edge];
+    finishSegmentEdit();
+    event.preventDefault();
+  }, true);
+
+  videoUploadBtn.onclick = videoEmptyUpload.onclick = () => videoUploadInput.click();
+  videoUploadInput.onchange = () => {
+    const file = videoUploadInput.files[0];
+    videoUploadInput.value = '';
+    if (file) submitJob(file);
+  };
+  videoEditSave.onclick = () => submitJob(null);
+  videoHistoryRefresh.onclick = videoProcessedRefresh.onclick = loadVideoHistory;
+  window.addEventListener('jmaka:language-changed', () => {
+    renderAll();
+    showPlan(exportPlan);
+    renderVideoLists();
   });
-
-  if (videoResetBtn) videoResetBtn.addEventListener('click', resetAllEdits);
-  if (videoTargetSize) videoTargetSize.addEventListener('change', () => {
-    const next = Number(videoTargetSize.value);
-    state.targetSizeMb = Number.isFinite(next) ? clamp(next, 0.1, 2048) : 1;
-    renderOutputControls();
-  });
-  if (videoModeVidcov) {
-    videoModeVidcov.addEventListener('click', () => {
-      switchOutputMode(state.outputMode === 'vidcov' ? 'episod' : 'vidcov');
-    });
-  }
-  if (sizeLimitButtons.length > 0) {
-    sizeLimitButtons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const raw = btn.dataset.sizeLimit || '10mb';
-        const value = Number.parseFloat(raw);
-        if (Number.isFinite(value) && value > 0) {
-          state.targetSizeMb = value;
-          state.selectedSizeLimit = raw;
-          switchOutputMode('episod');
-          state.muteAudio = false;
-          renderOutputControls();
-        }
-      });
-    });
-  }
-
-  if (videoPlayToggle && videoEditPreview) {
-    videoPlayToggle.addEventListener('click', () => {
-      if (videoEditPreview.paused) videoEditPreview.play();
-      else videoEditPreview.pause();
-    });
-    videoEditPreview.addEventListener('play', () => { videoPlayToggle.textContent = '⏸'; });
-    videoEditPreview.addEventListener('pause', () => { videoPlayToggle.textContent = '▶'; });
-  }
-
-  if (videoEditPreview) {
-    videoEditPreview.addEventListener('loadedmetadata', () => {
-      state.duration = Number(videoEditPreview.duration) || 0;
-      const activeSegments = state.storedName && isInTimeline(state.storedName)
-        ? getClipSegments(state.storedName)
-        : null;
-      state.segments = activeSegments && activeSegments.length > 0
-        ? activeSegments.map((x) => ({ start: x.start, end: x.end }))
-        : [{ start: 0, end: state.duration }];
-      state.activeSegmentIndex = 0;
-      state.trim = { ...state.segments[0] };
-      if (state.storedName && isInTimeline(state.storedName)) {
-        setStoredClipSegments(state.storedName, state.segments, state.duration);
-        state.verticalOffsetPx = getStoredClipOffset(state.storedName, state.outputMode);
-      } else {
-        state.verticalOffsetPx = 0;
-      }
-      state.timelineZoom = 1;
-      state.timelineStartSec = 0;
-      timelinePreviewState.dirty = true;
-      renderTimeline();
-      queueFilmstripRender(true);
-      renderCropRect();
-      renderPlaybackState();
-    });
-    videoEditPreview.addEventListener('timeupdate', renderPlayhead);
-  }
 
   if (videoTimelineStrip) {
     videoTimelineStrip.addEventListener('pointerdown', handleTimelinePointerDown);
@@ -1776,7 +1765,7 @@
   });
   if (videoTimelineOverview) {
     videoTimelineOverview.addEventListener('pointerdown', (event) => {
-      if (!state.duration) return;
+      if (!state.duration || !event.isPrimary || event.button !== 0) return;
       if (event.target === videoTimelineOverviewWindow) {
         timelineOverviewDrag = {
           startX: event.clientX,
@@ -1798,38 +1787,8 @@
       const up = () => {
         timelineOverviewDrag = null;
         if (videoTimelineOverviewWindow) videoTimelineOverviewWindow.classList.remove('is-dragging');
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', up);
       };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up, { once: true });
-      event.preventDefault();
-    });
-  }
-  window.addEventListener('keydown', (event) => {
-    if (videoEditModal.hidden) return;
-    const seg = state.segments[state.activeSegmentIndex];
-    if (!seg || !state.duration) return;
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    if (!event.altKey) return;
-    const dir = event.key === 'ArrowLeft' ? -1 : 1;
-    const step = event.ctrlKey ? 1 : 0.1;
-    const minGap = 0.1;
-    if (event.shiftKey) {
-      seg.end = clamp(seg.end + dir * step, seg.start + minGap, state.duration);
-    } else {
-      seg.start = clamp(seg.start + dir * step, 0, seg.end - minGap);
-    }
-    normalizeSegments();
-    renderTimeline();
-    event.preventDefault();
-  });
-  if (videoCropRect) videoCropRect.addEventListener('pointerdown', handleCropPointerDown);
-  if (videoHistoryRefresh) videoHistoryRefresh.addEventListener('click', (e) => { e.preventDefault(); loadVideoHistory(); });
-  if (videoProcessedRefresh) videoProcessedRefresh.addEventListener('click', (e) => { e.preventDefault(); loadVideoHistory(); });
-  if (videoUploadBtn && videoUploadInput) {
-    videoUploadBtn.addEventListener('click', () => {
-      videoUploadInput.click();
+      trackPointer(event, move, up);
     });
   }
 
@@ -1840,23 +1799,33 @@
   if (videoOverlayInput) {
     videoOverlayInput.addEventListener('change', async () => {
       const file = videoOverlayInput.files && videoOverlayInput.files[0];
-      if (!file) return;
+      if (!file || videoOverlayUploadBtn.disabled) return;
+      uploadingTemplate = true;
+      renderToolState();
+      renderSaveButton();
       const form = new FormData();
       form.append('file', file);
-      setStatus(vt('overlayUploading', 'Uploading overlay template...') + ' 0%', 0);
+      setStatus(vt('Загружаем шаблон…') + ' 0%', 0);
       try {
         const res = await uploadFormWithProgress('upload-video-overlay-template', form, (pct) => {
-          setStatus(`${vt('overlayUploading', 'Uploading overlay template...')} ${Math.round(pct)}%`, pct);
+          setStatus(`${vt('Загружаем шаблон…')} ${Math.round(pct)}%`, pct);
         });
         const data = res.data;
-        if (!res.ok) throw new Error(data && data.error ? data.error : `overlay upload failed (${res.status})`);
+        if (!res.ok) {
+          setStatus(vt(data?.code || 'loadError', 'Overlay upload failed.'), 0);
+          return;
+        }
         state.overlayTemplateRelativePath = data && data.relativePath ? data.relativePath : null;
         await loadOverlayTemplates();
-        setStatus(vt('overlayUploaded', 'Overlay uploaded'), 100);
+        setStatus(vt('Шаблон загружен'), 100);
       } catch (err) {
-        setStatus(`${vt('overlayUploadFailed', 'Overlay upload failed:')} ${String(err || '').trim()}`.trim(), 0);
+        setStatus(vt('Ошибка изменения шаблона'), 0);
       } finally {
         videoOverlayInput.value = '';
+        uploadingTemplate = false;
+        renderToolState();
+        schedulePlan();
+        renderSaveButton();
       }
     });
   }
@@ -1865,6 +1834,7 @@
     videoOverlaySelect.addEventListener('change', () => {
       const value = videoOverlaySelect.value || null;
       state.overlayTemplateRelativePath = value;
+      schedulePlan();
       renderOverlayPreview();
       if (videoOverlayRenameBtn) videoOverlayRenameBtn.disabled = !value;
       if (videoOverlayDeleteBtn) videoOverlayDeleteBtn.disabled = !value;
@@ -1876,11 +1846,11 @@
       const selected = getSelectedOverlayTemplate();
       if (!selected || !selected.fileName) return;
       const currentName = selected.displayName || selected.fileName;
-      const nextName = window.prompt(vt('overlayNamePrompt', 'Overlay name'), currentName);
+      const nextName = window.prompt(vt('Название шаблона'), currentName);
       if (nextName === null) return;
       const normalized = String(nextName || '').trim();
       if (!normalized) return;
-      setStatus(vt('overlayRenaming', 'Renaming overlay...'), null, { indeterminate: true });
+      setStatus(vt('Переименовываем шаблон…'), null, { indeterminate: true });
       try {
         const res = await fetch(toAbsoluteUrl(`video-overlay-templates/${encodeURIComponent(selected.fileName)}/rename`), {
           method: 'POST',
@@ -1895,9 +1865,9 @@
         state.overlayTemplateRelativePath = data && data.relativePath ? data.relativePath : state.overlayTemplateRelativePath;
         renderOverlayTemplates();
         renderOverlayPreview();
-        setStatus(vt('overlayRenamed', 'Overlay renamed'), 100);
+        setStatus(vt('Шаблон переименован'), 100);
       } catch (err) {
-        setStatus(`${vt('overlayRenameFailed', 'Overlay rename failed:')} ${String(err || '').trim()}`.trim(), 0);
+        setStatus(vt('Ошибка изменения шаблона'), 0);
       }
     });
   }
@@ -1907,9 +1877,9 @@
       const selected = getSelectedOverlayTemplate();
       if (!selected || !selected.fileName) return;
       const name = selected.displayName || selected.fileName;
-      if (!window.confirm(`${vt('overlayDeleteConfirmPrefix', 'Delete overlay')} "${name}" ${vt('overlayDeleteConfirmSuffix', 'permanently?')}`)) return;
+      if (!window.confirm(`${vt('Удалить шаблон?')} ${name}`)) return;
 
-      setStatus(vt('overlayDeleting', 'Deleting overlay...'), null, { indeterminate: true });
+      setStatus(vt('Удаляем шаблон…'), null, { indeterminate: true });
       try {
         const res = await fetch(toAbsoluteUrl(`video-overlay-templates/${encodeURIComponent(selected.fileName)}`), {
           method: 'DELETE'
@@ -1924,191 +1894,12 @@
         await loadOverlayTemplates();
         renderOverlayTemplates();
         renderOverlayPreview();
-        setStatus(vt('overlayDeleted', 'Overlay deleted'), 100);
+        setStatus(vt('Шаблон удалён'), 100);
       } catch (err) {
-        setStatus(`${vt('overlayDeleteFailed', 'Overlay delete failed:')} ${String(err || '').trim()}`.trim(), 0);
+        setStatus(vt('Ошибка изменения шаблона'), 0);
       }
     });
   }
-
-  if (videoUploadInput) {
-    videoUploadInput.addEventListener('change', async () => {
-      const file = videoUploadInput.files && videoUploadInput.files[0];
-      if (!file) return;
-      const form = new FormData();
-      form.append('file', file);
-      setStatus(vt('videoUploading', 'Uploading video... 0%'), 0);
-      try {
-        const res = await uploadFormWithProgress('upload-video', form, (pct) => {
-          setStatus(`${vt('videoUploading', 'Uploading video...')} ${Math.round(pct)}%`, pct);
-        });
-        const data = res.data;
-        if (!res.ok) {
-          const msg = data && data.error ? data.error : `upload failed (${res.status})`;
-          if (res.status === 413) throw new Error('Payload too large. Increase reverse-proxy body limit (e.g. nginx client_max_body_size).');
-          throw new Error(msg);
-        }
-
-        if (data && data.jobId) {
-          const normalizeStartedAt = Date.now();
-          const normalizeJob = await waitForUploadNormalizeCompletion(data.jobId, 1800000, (p) => {
-            const pct = Number.isFinite(p.progress) ? p.progress : null;
-            const elapsedSec = (Date.now() - normalizeStartedAt) / 1000;
-            const etaSec = pct != null && pct > 1 ? (elapsedSec * (100 - pct)) / pct : null;
-            const etaText = Number.isFinite(etaSec) ? ` • ~${formatEta(etaSec)} ${vt('etaLeft', 'left')}` : '';
-            const label = pct != null
-              ? `${vt('videoNormalize', 'Normalizing format for editor...')} ${Math.round(pct)}%${etaText}`
-              : `${vt('videoNormalizeElapsed', 'Normalizing format for editor... elapsed')} ${formatEta(elapsedSec)}`;
-            setStatus(label, pct, { indeterminate: pct == null });
-          }, 1000);
-
-          if (normalizeJob.status !== 'SUCCEEDED') {
-            throw new Error(normalizeJob.error || 'normalize failed');
-          }
-          state.storedName = normalizeJob.storedName || state.storedName;
-          if (videoEditPreview && normalizeJob.relativePath) {
-            const url = withCacheBust ? withCacheBust(normalizeJob.relativePath, normalizeJob.storedName || normalizeJob.jobId) : normalizeJob.relativePath;
-            videoEditPreview.src = url;
-            timelinePreviewState.dirty = true;
-          }
-        } else {
-          state.storedName = data.storedName;
-          if (videoEditPreview && data.relativePath) {
-            const url = withCacheBust ? withCacheBust(data.relativePath, data.storedName) : data.relativePath;
-            videoEditPreview.src = url;
-            timelinePreviewState.dirty = true;
-          }
-        }
-        setStatus(vt('videoUploaded', 'Video uploaded. Select timeline segments and click Process.'), 100, { indeterminate: false });
-        await loadVideoHistory();
-        renderOutputControls();
-      } catch (err) {
-        if (err && err.name === 'AbortError') return;
-        setStatus(`${vt('videoUploadErrorPrefix', 'Video upload error.')} ${String(err || '').trim()}`.trim(), 0, { indeterminate: false });
-      }
-          }, 1000, createModalPollingSignal());
-  }
-
-  if (videoEditSave) {
-    videoEditSave.addEventListener('click', async () => {
-      const processSourceNames = getProcessSourceNames();
-      if (processSourceNames.length === 0) return;
-      const primaryStoredName = processSourceNames[0];
-      normalizeSegments();
-      saveActiveClipTrim();
-      const isVidcovMode = state.outputMode === 'vidcov';
-      const stageRect = videoPreviewStage ? videoPreviewStage.getBoundingClientRect() : null;
-      const outputHeight = isVidcovMode ? 404 : 720;
-      const offsetOutPx = stageRect && stageRect.height
-        ? (state.verticalOffsetPx / stageRect.height) * outputHeight
-        : 0;
-      const targetSizeMb = isVidcovMode ? 1.5 : state.targetSizeMb;
-      const muteAudio = isVidcovMode ? true : state.muteAudio;
-      const sourceClips = processSourceNames.map((storedName) => {
-        const clipTrim = getClipTrim(storedName);
-        const clipSegments = getClipSegments(storedName);
-        return {
-          storedName,
-          trimStartSec: clipTrim ? clipTrim.start : 0,
-          trimEndSec: clipTrim ? clipTrim.end : getClipDuration(storedName),
-          segments: clipSegments.map((seg) => ({ startSec: seg.start, endSec: seg.end }))
-        };
-      });
-
-      const payload = {
-        storedName: primaryStoredName,
-        sourceStoredNames: processSourceNames,
-        sourceClips,
-        trimStartSec: state.segments[0]?.start ?? 0,
-        trimEndSec: state.segments[state.segments.length - 1]?.end ?? 0,
-        cutStartSec: null,
-        cutEndSec: null,
-        outputWidth: 1280,
-        targetSizeMb,
-        // Keep the same vertical offset sign convention across all output modes
-        // so Vidcov matches Episod (10/20/30) behavior from preview.
-        verticalOffsetPx: -offsetOutPx,
-        segments: state.segments.map((x) => ({ startSec: x.start, endSec: x.end })),
-        cropX: state.crop.x,
-        cropY: state.crop.y,
-        cropW: state.crop.w,
-        cropH: state.crop.h,
-        rotateDeg: state.rotateDeg,
-        flipH: state.flipH,
-        flipV: state.flipV,
-        speed: state.speed,
-        muteAudio,
-        encodingMode: isVidcovMode ? 'VIDCOV' : 'BALANCED',
-        overlayTemplateRelativePath: state.overlayTemplateRelativePath
-      };
-
-      setProcessing(true);
-      setStatus(vt('videoProcessing', 'Processing video... 0%'), 0);
-      const processingStartedAt = Date.now();
-      const minVisualProcessMs = 1200;
-      try {
-        const res = await fetch(toAbsoluteUrl('video-process'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        let data;
-        try { data = await res.json(); } catch { data = null; }
-        if (!res.ok) throw new Error(data && data.error ? data.error : 'process failed');
-
-        if (!data || !data.jobId) throw new Error(vt('serverNoJobId', 'Server did not return jobId'));
-        const job = await waitForJobCompletion(data.jobId, 180000, (p) => {
-          const pct = Number.isFinite(p.progress) ? p.progress : null;
-          let label;
-          if (p.status === 'QUEUED') {
-            label = vt('videoQueue', 'Queued...');
-          } else if (pct != null) {
-            const elapsedSec = (Date.now() - processingStartedAt) / 1000;
-            const etaSec = pct > 1 ? (elapsedSec * (100 - pct)) / pct : null;
-            const etaText = Number.isFinite(etaSec) ? ` • ~${formatEta(etaSec)} ${vt('etaLeft', 'left')}` : '';
-            label = `${vt('videoProcessing', 'Processing video...')} ${Math.round(pct)}%${etaText}`;
-          } else {
-            label = vt('videoProcessing', 'Processing video...');
-          }
-          setStatus(label, pct ?? 0);
-        }, 1000, createModalPollingSignal());
-
-        const spentMs = Date.now() - processingStartedAt;
-        if (spentMs < minVisualProcessMs) {
-          await new Promise((resolve) => setTimeout(resolve, minVisualProcessMs - spentMs));
-        }
-        if (job.status !== 'SUCCEEDED') {
-          const statusMsg = vt('jobFinishedWithStatus', 'Job finished with status');
-          throw new Error(job.error || `${statusMsg} ${job.status}`);
-        }
-
-        if (videoEditPreview && job.relativeOutputPath) {
-          videoEditPreview.src = withCacheBust ? withCacheBust(job.relativeOutputPath, data.jobId) : job.relativeOutputPath;
-          timelinePreviewState.dirty = true;
-        }
-
-        setStatus(vt('videoDone', 'Done. The result appeared in Processed.'), 100);
-        await loadVideoHistory();
-        console.info(`Results refreshed (${processed.length})`);
-      } catch (err) {
-        if (err && err.name === 'AbortError') return;
-        setStatus(`${vt('videoProcessErrorPrefix', 'Video processing error.')} ${String(err || '').trim()}`.trim(), 0);
-      } finally {
-        setProcessing(false);
-      }
-    });
-  }
-
-  window.addEventListener('resize', () => {
-    renderCropRect();
-    renderTimeline();
-  });
 
   renderAll();
-
-  window.addEventListener('jmaka:language-changed', () => {
-    if (!videoEditModal.hidden) {
-      renderToolState();
-    }
-  });
 })();

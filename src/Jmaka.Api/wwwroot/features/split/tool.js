@@ -78,24 +78,6 @@ function splitClampMove(which, st, halfW, halfH) {
   st.y = Math.min(Math.max(st.y, minY), maxY);
 }
 
-function splitClampResize(which, st, halfW, halfH, aspect) {
-  const minW = 60;
-  const maxWHard = 20000;
-
-  // In half mode there is no "forbidden" crossing; the other side is simply clipped.
-  st.w = Math.max(minW, Math.min(st.w, maxWHard));
-  st.h = st.w / aspect;
-
-  splitClampMove(which, st, halfW, halfH);
-}
-
-function splitLayoutDefaults() {
-  // Layout inside each half container.
-  for (const which of ['a', 'b']) {
-    splitLayoutDefaultFor(which);
-  }
-}
-
 function splitLayoutDefaultFor(which) {
   const st = which === 'a' ? splitState.a : splitState.b;
   if (!st.url || !st.natW || !st.natH) return;
@@ -136,18 +118,18 @@ function splitReflowOnResize() {
     const sx = halfW / prev.w;
     const sy = halfH / prev.h;
     st.x *= sx;
-    st.y *= sy;
+    st.y = (st.y + st.h / 2) * sy - st.h * sx / 2;
     st.w *= sx;
-    st.h *= sy;
+    st.h = st.w * st.natH / st.natW;
     splitClampMove(which, st, halfW, halfH);
     splitRememberViewSize(which, halfW, halfH);
     splitShowItem(which);
   }
 }
 
-async function fetchHistoryRaw() {
+async function fetchHistoryRaw(signal) {
   try {
-    const res = await fetch(toAbsoluteUrl('history'), { cache: 'no-store' });
+    const res = await fetch(toAbsoluteUrl('history'), { cache: 'no-store', signal });
     const text = await res.text();
     let data;
     try { data = JSON.parse(text); } catch { data = []; }
@@ -160,6 +142,7 @@ async function fetchHistoryRaw() {
 
 function splitGetPreviewUrl(item) {
   if (!item) return null;
+  if (item.isCropped) return splitGetOriginalUrl(item);
   const rel = item.previewRelativePath ? item.previewRelativePath : item.originalRelativePath;
   if (!rel) return null;
   return withCacheBust(String(rel), item.storedName);
@@ -206,45 +189,37 @@ function splitGetOriginalUrl(item) {
   return withCacheBust(rel, item.storedName);
 }
 
+function loadSplitSlot(state, which, storedName, el, apply, hint, layout) {
+  const item = state.history.find(it => it.storedName === storedName);
+  const img = el?.querySelector('img.split-img');
+  if (!item || !img || state.busy) return;
+  if (state[which].storedName === storedName && img.hasAttribute('src')) return;
+
+  // Геометрия принадлежит слоту. Подмена и запоздалый load не трогают соседние кадры.
+  const slot = { storedName, url: splitGetOriginalUrl(item), natW: 0, natH: 0 };
+  state[which] = slot;
+  apply.disabled = true;
+  el.hidden = true;
+  img.onload = () => {
+    if (!state.open || state[which] !== slot) return;
+    slot.natW = img.naturalWidth;
+    slot.natH = img.naturalHeight;
+    el.hidden = false;
+    layout(which);
+    apply.disabled = !state.a.natW || !state.b.natW || (state.c && !state.c.natW);
+  };
+  img.onerror = () => {
+    if (!state.open || state[which] !== slot) return;
+    img.removeAttribute('src');
+    if (hint) hint.textContent = t('loadError');
+  };
+  img.src = slot.url;
+  img.alt = item.originalName || storedName;
+}
+
 function splitSetItemFromStoredName(which, storedName) {
   const el = which === 'a' ? splitItemA : splitItemB;
-  if (!el) return;
-
-  const img = el.querySelector('img.split-img');
-  if (!img) return;
-
-  const item = splitState.history.find(x => x && x.storedName === storedName);
-  if (!item) {
-    el.hidden = true;
-    return;
-  }
-
-  const url = splitGetOriginalUrl(item);
-  if (!url) {
-    el.hidden = true;
-    return;
-  }
-
-  const st = which === 'a' ? splitState.a : splitState.b;
-  st.storedName = item.storedName;
-  st.url = url;
-
-  el.hidden = false;
-  splitBringToFront(which);
-
-  img.onload = () => {
-    st.natW = img.naturalWidth || 0;
-    st.natH = img.naturalHeight || 0;
-    // Replacing one slot should not reset neighboring slot transforms.
-    splitLayoutDefaultFor(which);
-  };
-
-  img.onerror = () => {
-    if (splitHint) splitHint.textContent = t('Failed to load 1280 image for Split.');
-  };
-
-  img.src = url;
-  img.alt = item.originalName || item.storedName || '';
+  loadSplitSlot(splitState, which, storedName, el, splitApplyBtn, splitHint, splitLayoutDefaultFor);
 }
 
 async function openSplitModal() {
@@ -261,7 +236,12 @@ async function openSplitModal() {
     splitHint.textContent = t('Loading list...');
   }
 
-  splitState.history = await fetchHistoryRaw();
+  splitApplyBtn.disabled = true;
+  const controller = new AbortController();
+  splitState.loading = controller;
+  const history = await fetchHistoryRaw(controller.signal);
+  if (controller.signal.aborted) return;
+  splitState.history = history;
   // allow any uploaded image (no need to pre-generate resized)
   const candidates = splitState.history.filter(it => !!(it && it.originalRelativePath && it.imageWidth && it.imageHeight));
 
@@ -275,7 +255,7 @@ async function openSplitModal() {
       btn.className = 'split-thumb';
       btn.dataset.sn = it.storedName;
       btn.title = it.originalName || it.storedName || '';
-      btn.setAttribute('aria-label', `Выбрать изображение ${it.originalName || it.storedName || ''}`);
+      btn.setAttribute('aria-label', `${t('Выбрать изображение')} ${it.originalName || it.storedName || ''}`);
 
       const img = document.createElement('img');
       img.alt = it.originalName || it.storedName || '';
@@ -324,15 +304,16 @@ async function openSplitModal() {
       : t('No uploaded images.');
   }
 
-  if (splitApplyBtn) {
-    splitApplyBtn.disabled = candidates.length === 0;
-  }
 }
 
 function closeSplitModal() {
   if (!splitModal) return;
   splitModal.hidden = true;
   splitState.open = false;
+  splitState.busy?.abort();
+  splitState.busy = null;
+  splitState.loading?.abort();
+  splitState.loading = null;
   splitState.action = null;
 
   if (splitItemA) splitItemA.hidden = true;
@@ -345,19 +326,17 @@ function closeSplitModal() {
   if (splitTargetImgA) splitTargetImgA.removeAttribute('src');
   if (splitTargetImgB) splitTargetImgB.removeAttribute('src');
 
-  // stop image loading
-  if (splitItemA) {
-    const img = splitItemA.querySelector('img.split-img');
-    if (img) img.removeAttribute('src');
-  }
-  if (splitItemB) {
-    const img = splitItemB.querySelector('img.split-img');
-    if (img) img.removeAttribute('src');
+  for (const el of [splitItemA, splitItemB]) {
+    const img = el?.querySelector('img.split-img');
+    if (!img) continue;
+    img.onload = img.onerror = null;
+    img.removeAttribute('src');
+    splitState[el.dataset.i].natW = 0;
   }
 }
 
 async function applySplit() {
-  if (!splitState.open) return;
+  if (!splitState.open || splitApplyBtn.disabled) return;
 
   const a = splitState.a;
   const b = splitState.b;
@@ -382,44 +361,8 @@ async function applySplit() {
     b: { x: b.x, y: b.y, w: b.w, h: b.h, viewW: halfB.w, viewH: halfB.h }
   };
 
-  try {
-    if (splitApplyBtn) splitApplyBtn.disabled = true;
-    setBusy(true);
-    if (splitHint) splitHint.textContent = t('splitWorking');
-
-    const res = await fetch(toAbsoluteUrl('split'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req)
-    });
-
-    const text = await res.text();
-    let data;
-    try { data = JSON.parse(text); } catch { data = text; }
-
-    if (!res.ok) {
-      if (splitHint) splitHint.textContent = t('splitError');
-      showResult(data);
-      return;
-    }
-
-    showResult(data);
-
-    // Split output is independent, but sources may change; still bump cache for involved sources.
-    cacheBust.set(a.storedName, Date.now());
-    cacheBust.set(b.storedName, Date.now());
-
-    await loadComposites();
-
-    hint.textContent = t('splitCreated');
-    closeSplitModal();
-  } catch (e) {
-    if (splitHint) splitHint.textContent = t('splitError');
-    showResult(String(e));
-  } finally {
-    setBusy(false);
-    if (splitApplyBtn) splitApplyBtn.disabled = false;
-  }
+  await saveComposition(splitState, splitApplyBtn, splitHint, 'split', req,
+    'splitWorking', 'splitCreated', 'splitError', closeSplitModal);
 }
 
 function wireSplitUI() {
@@ -480,57 +423,11 @@ function wireSplitUI() {
   const wireItem = (which, el) => {
     if (!el) return;
 
-    el.addEventListener('pointerdown', (e) => {
-      if (!splitState.open) return;
-
-      const t = e.target;
-      let handle = t && t.dataset ? t.dataset.h : null;
-      const p = splitGetPointerPosInHalf(which, e);
-
-      const st = which === 'a' ? splitState.a : splitState.b;
-      if (!st || !st.url) return;
-
-      splitBringToFront(which);
-
-      // If user starts interacting, set active pick target too (convenience).
-      splitState.pickTarget = which;
-      if (splitPickTargetA) splitPickTargetA.classList.toggle('is-active', which === 'a');
-      if (splitPickTargetB) splitPickTargetB.classList.toggle('is-active', which === 'b');
-
-      // If not on a handle element - allow resize by grabbing ANY point near the edges.
-      if (!handle) {
-        const localX = p.x - st.x;
-        const localY = p.y - st.y;
-        handle = detectEdgeHandle(localX, localY, st.w, st.h, 12).handle;
-      }
-
-      if (handle) {
-        splitState.action = {
-          type: 'resize',
-          which,
-          handle,
-          startX: p.x,
-          startY: p.y,
-          startRect: { x: st.x, y: st.y, w: st.w, h: st.h }
-        };
-      } else {
-        splitState.action = {
-          type: 'move',
-          which,
-          offsetX: p.x - st.x,
-          offsetY: p.y - st.y
-        };
-      }
-
-      try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      e.preventDefault();
-    });
-
     el.addEventListener('pointermove', (e) => {
       if (!splitState.open) return;
 
       const st = which === 'a' ? splitState.a : splitState.b;
-      if (!st || !st.url) return;
+      if (!st?.natW) return;
 
       const p = splitGetPointerPosInHalf(which, e);
 
@@ -547,15 +444,56 @@ function wireSplitUI() {
         }
         return;
       }
+    });
 
-      if (splitState.action.which !== which) return;
+    wireImageDrag(el, splitState, e => {
+      const t = e.target;
+      let handle = t && t.dataset ? t.dataset.h : null;
+      const p = splitGetPointerPosInHalf(which, e);
+
+      const st = which === 'a' ? splitState.a : splitState.b;
+      if (!st?.natW) return;
+
+      splitBringToFront(which);
+
+      // If user starts interacting, set active pick target too (convenience).
+      setPickTarget(which);
+
+      // If not on a handle element - allow resize by grabbing ANY point near the edges.
+      if (!handle) {
+        const localX = p.x - st.x;
+        const localY = p.y - st.y;
+        handle = detectEdgeHandle(localX, localY, st.w, st.h, 12).handle;
+      }
+
+      if (handle) {
+        return {
+          type: 'resize',
+          which,
+          handle,
+          startX: p.x,
+          startY: p.y,
+          startRect: { x: st.x, y: st.y, w: st.w, h: st.h }
+        };
+      } else {
+        return {
+          type: 'move',
+          which,
+          offsetX: p.x - st.x,
+          offsetY: p.y - st.y
+        };
+      }
+    }, (e, action) => {
+      const st = splitState[which];
+      const p = splitGetPointerPosInHalf(which, e);
+      if (action.which !== which) return;
 
       const { w: halfW, h: halfH } = splitGetHalfSize(which);
       if (!halfW || !halfH) return;
 
-      if (splitState.action.type === 'move') {
-        st.x = p.x - splitState.action.offsetX;
-        st.y = p.y - splitState.action.offsetY;
+      if (action.type === 'move') {
+        st.x = p.x - action.offsetX;
+        st.y = p.y - action.offsetY;
         splitClampMove(which, st, halfW, halfH);
         splitRememberViewSize(which, halfW, halfH);
         splitShowItem(which);
@@ -563,12 +501,12 @@ function wireSplitUI() {
       }
 
       // resize (proportional), with anchors depending on handle
-      const dx = p.x - splitState.action.startX;
-      const dy = p.y - splitState.action.startY;
+      const dx = p.x - action.startX;
+      const dy = p.y - action.startY;
 
       const aspect = st.natW && st.natH ? (st.natW / st.natH) : 1;
-      const sr = splitState.action.startRect;
-      const h = String(splitState.action.handle || 'br');
+      const sr = action.startRect;
+      const h = String(action.handle || 'br');
 
       // Compute width delta based on handle direction.
       const dwX = (h.includes('l') ? -dx : dx);
@@ -609,14 +547,6 @@ function wireSplitUI() {
       splitShowItem(which);
     });
 
-    const end = (e) => {
-      if (!splitState.action || splitState.action.which !== which) return;
-      splitState.action = null;
-      try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-    };
-
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
   };
 
   wireItem('a', splitItemA);
@@ -624,14 +554,14 @@ function wireSplitUI() {
 
   // Zoom по колёсику мыши в Split (увеличивает/уменьшает картинку под курсором)
   splitStage.addEventListener('wheel', (e) => {
-    if (!splitState.open) return;
+    if (!splitState.open || splitState.busy) return;
 
     // определяем, над какой половиной находимся
     const stageRect = splitStage.getBoundingClientRect();
     const midX = stageRect.left + stageRect.width / 2;
     const which = e.clientX < midX ? 'a' : 'b';
     const st = which === 'a' ? splitState.a : splitState.b;
-    if (!st || !st.url) return;
+    if (!st?.natW) return;
 
     const { w: halfW, h: halfH } = splitGetHalfSize(which);
     if (!halfW || !halfH) return;

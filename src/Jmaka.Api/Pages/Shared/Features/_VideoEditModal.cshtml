@@ -3,66 +3,110 @@
     <div class="modal-card video-edit-card" role="dialog" aria-modal="true" aria-labelledby="videoEditModalTitle" aria-describedby="videoStatusText">
       <div class="modal-header">
         <div class="modal-title-wrap">
-          <div id="videoEditModalTitle" class="modal-title" data-i18n="Video Edit">Video Edit</div>
-          <div class="modal-sub"><span class="modal-subtext" data-i18n="Trim, crop, rotate and size tuning.">Trim, crop, rotate and size tuning.</span></div>
+          <div id="videoEditModalTitle" class="modal-title">Видеоредактор</div>
+          <div class="modal-sub"><span id="videoPlan" class="modal-subtext"></span></div>
         </div>
-        <button id="videoEditClose" class="modal-x" type="button" aria-label="Close" data-i18n-aria-label="Close">×</button>
+        <button id="videoEditClose" class="modal-x" type="button" aria-label="Закрыть">×</button>
       </div>
 
       <div class="video-edit-toolbar">
         <div class="video-tool-group">
-          <button class="tool-btn" data-tool="trim" type="button" title="Trim">
+          <button class="tool-btn" data-tool="trim" type="button" title="Обрезка">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M3 2l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1zm-10 5l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1zm-10 5l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1zm5 0l1 1-1 1-1-1 1-1z"/>
               <path d="M2 1h3v14H2V1zm9 0h3v14h-3V1z" fill-opacity="0.45"/>
             </svg>
-            <span>Trim</span>
+            <span>Обрезка</span>
           </button>
-          <button class="tool-btn" data-tool="crop" type="button" title="Crop">
+          <button class="tool-btn" data-tool="crop" type="button" title="Кадр">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M11 1h1v3h3v1h-3v6h-1V5H5v6H4v1h6v3h1v-3h4v-1h-4V1z"/>
               <path d="M1 4h3v1H1V4zm0 6h3v1H1v-1z"/>
             </svg>
-            <span>Crop</span>
+            <span>Кадр</span>
           </button>
-          <button class="tool-btn" data-tool="rotate" type="button" title="Rotate">
+          <button class="tool-btn" data-tool="rotate" type="button" title="Поворот">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M8 2a6 6 0 016 6h2A8 8 0 008 0v2zm0 12a6 6 0 01-6-6H0a8 8 0 008 8v-2z"/>
               <path d="M14 8l2-2 2 2h-4z"/>
             </svg>
-            <span>Rotate</span>
+            <span>Поворот</span>
           </button>
-          <button class="tool-btn" data-tool="flip" type="button" title="Flip">
+          <button class="tool-btn" data-tool="flip" type="button" title="Отражение">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M8 1l3 3H9v8h2l-3 3-3-3h2V4H5l3-3z"/>
             </svg>
-            <span>Flip</span>
+            <span>Отражение</span>
           </button>
-          <button class="tool-btn" data-tool="speed" type="button" title="Speed">
+          <button class="tool-btn" data-tool="speed" type="button" title="Скорость">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M8 2a6 6 0 100 12A6 6 0 008 2zm0 1a5 5 0 110 10A5 5 0 018 3z"/>
               <path d="M8 5v3h3V7H9V5H8z"/>
             </svg>
-            <span>Speed</span>
+            <span>Скорость</span>
           </button>
         </div>
         <div class="video-tool-group video-tool-group-right">
-          <button id="videoOverlayUploadBtn" class="tool-btn" type="button" title="Upload overlay" data-i18n-title="Upload overlay" data-i18n="Overlay Upload">Overlay Upload</button>
-          <button id="videoOverlayRenameBtn" class="tool-btn" type="button" title="Rename selected overlay" data-i18n-title="Rename selected overlay" data-i18n="Rename">Rename</button>
-          <button id="videoOverlayDeleteBtn" class="tool-btn video-overlay-delete-btn" type="button" title="Delete selected overlay" aria-label="Delete selected overlay" data-i18n-title="Delete selected overlay" data-i18n-aria-label="Delete selected overlay">×</button>
-          <select id="videoOverlaySelect" class="video-overlay-select" aria-label="Overlay template" data-i18n-aria-label="Overlay template">
-            <option value="" data-i18n="No overlay">No overlay</option>
+          <button id="videoOverlayUploadBtn" class="tool-btn" type="button" title="Загрузить шаблон">Загрузить шаблон</button>
+          <button id="videoOverlayRenameBtn" class="tool-btn" type="button" title="Переименовать шаблон">Переименовать</button>
+          <button id="videoOverlayDeleteBtn" class="tool-btn video-overlay-delete-btn" type="button" title="Удалить шаблон" aria-label="Удалить шаблон">×</button>
+          <select id="videoOverlaySelect" class="video-overlay-select" aria-label="Шаблон">
+            <option value="">Без шаблона</option>
           </select>
         </div>
       </div>
 
-      <div class="video-helper-text" data-i18n="Use timeline below to select video segments">Use timeline below to select video segments</div>
+      <div class="video-helper-text">
+        <div class="video-context">
+          <strong id="videoContext"></strong>
+          <button id="videoAddPreview" class="btn small" type="button" hidden>Добавить в монтаж</button>
+          <button id="videoShowSource" class="btn small" type="button" hidden>Исходник</button>
+          <button id="videoReturnToEdit" class="btn small" type="button" hidden>К монтажу</button>
+        </div>
+        <div class="video-tool-panels">
+          <div class="video-tool-panel" data-tool-panel="trim"><span>Перетащите границы, чтобы задать отрезок.</span></div>
+          <div class="video-tool-panel" data-tool-panel="crop" hidden>
+            <div class="panel-controls">
+              <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="16:9">16:9</button>
+              <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="1:1">1:1</button>
+              <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="9:16">9:16</button>
+              <label class="video-speed-label"><span>Масштаб</span>
+                <input id="videoCropZoom" type="range" min="1" max="8" step="0.01" value="1" />
+                <output id="videoCropZoomValue" for="videoCropZoom">1×</output>
+              </label>
+              <button id="videoFrameReset" class="btn small" type="button">По центру</button>
+            </div>
+          </div>
+          <div class="video-tool-panel" data-tool-panel="rotate" hidden>
+            <div class="panel-controls">
+              <button id="videoRotateCw" class="btn small" type="button">↻ 90°</button>
+              <button id="videoRotateCcw" class="btn small" type="button">↺ 90°</button>
+              <button id="videoRotateReset" class="btn small" type="button">Сбросить</button>
+            </div>
+          </div>
+          <div class="video-tool-panel" data-tool-panel="flip" hidden>
+            <div class="panel-controls">
+              <button id="videoFlipH" class="btn small" type="button">↔ По горизонтали</button>
+              <button id="videoFlipV" class="btn small" type="button">↕ По вертикали</button>
+              <button id="videoFlipReset" class="btn small" type="button">Сбросить</button>
+            </div>
+          </div>
+          <div class="video-tool-panel" data-tool-panel="speed" hidden>
+            <div class="panel-controls">
+              <label class="video-speed-label"><span>Скорость</span> <span id="videoSpeedValue">1.0x</span>
+                <input id="videoSpeedRange" type="range" min="0.25" max="2" step="0.25" value="1" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div class="modal-body video-edit-body">
         <section class="video-edit-main">
           <div class="video-preview-wrap">
             <div class="video-preview-stage">
-              <video id="videoEditPreview" class="video-preview" playsinline></video>
+              <button id="videoEmptyUpload" class="btn small" type="button">Выбрать видео</button>
+              <video id="videoEditPreview" class="video-preview" playsinline hidden></video>
               <img id="videoOverlayPreview" class="video-overlay-preview" alt="" hidden />
               <div id="videoCropOverlay" class="video-crop-overlay" hidden>
                 <div id="videoCropRect" class="video-crop-rect" role="presentation">
@@ -78,15 +122,15 @@
           <div class="video-timeline">
             <div class="timeline-zoom-row">
               <div class="timeline-zoom-controls">
-                <button id="videoTimelineZoomOut" class="btn small" type="button" title="Zoom out">-</button>
-                <button id="videoTimelineZoomIn" class="btn small" type="button" title="Zoom in">+</button>
-                <button id="videoTimelineZoomFit" class="btn small" type="button" title="Fit">Fit</button>
+                <button id="videoTimelineZoomOut" class="btn small" type="button" title="Сжать шкалу">-</button>
+                <button id="videoTimelineZoomIn" class="btn small" type="button" title="Расширить шкалу">+</button>
+                <button id="videoTimelineZoomFit" class="btn small" type="button" title="Вся шкала">Вся шкала</button>
                 <span id="videoTimelineZoomLabel" class="timeline-zoom-label">1.0x</span>
               </div>
               <div class="timeline-zoom-center timeline-clip-controls">
-                <div id="videoTimelineClips" class="timeline-clips" aria-label="Selected timeline clips" data-i18n-aria-label="Selected timeline clips"></div>
+                <div id="videoTimelineClips" class="timeline-clips" aria-label="Клипы на таймлайне"></div>
               </div>
-              <div class="timeline-zoom-hint" data-i18n="Wheel: zoom, Shift+wheel: pan">Wheel: zoom, Shift+wheel: pan</div>
+              <div class="timeline-zoom-hint">Колесо меняет масштаб, Shift с колесом сдвигает шкалу</div>
             </div>
             <div class="timeline-strip-wrap">
               <div class="timeline-strip" id="videoTimelineStrip">
@@ -95,71 +139,42 @@
                 <div id="videoTimelinePlayhead" class="timeline-playhead"></div>
               </div>
               <div class="timeline-strip-add">
-                <button id="videoTimelineAddBtn" class="timeline-add-btn" type="button" title="Add video to end" aria-label="Add video to end" data-i18n-title="Add video to end" data-i18n-aria-label="Add video to end">+</button>
-                <div id="videoTimelineAddMenu" class="timeline-add-menu" hidden></div>
+                <button id="videoTimelineAddBtn" class="timeline-add-btn" type="button" title="Добавить клип в конец" aria-label="Добавить клип в конец" aria-controls="videoTimelineAddMenu" aria-expanded="false">+</button>
               </div>
             </div>
-            <div class="timeline-overview" id="videoTimelineOverview" title="Timeline overview">
+            <div class="timeline-overview" id="videoTimelineOverview" title="Обзор таймлайна">
               <div class="timeline-overview-window" id="videoTimelineOverviewWindow"></div>
             </div>
             <div class="timeline-meta">
               <div class="timeline-range">IN <span id="videoTrimStartLabel">00:00</span> - OUT <span id="videoTrimEndLabel">00:00</span></div>
-              <div class="timeline-help">Drag boundaries to set segment.</div>
               <div class="timeline-segment-controls">
-                <button id="videoAddSegment" class="btn small" type="button" title="Add segment" data-i18n-title="Add segment" data-i18n="+ Segment">+ Segment</button>
-                <button id="videoRemoveSegment" class="btn small" type="button" title="Remove active segment" data-i18n-title="Remove active segment" data-i18n="- Segment">- Segment</button>
-                <span id="videoSegmentsInfo" class="timeline-segments-info">1 segment</span>
+                <button id="videoSplitSegment" class="btn small" type="button" title="Разрезать по курсору без потери кадров">Разрезать здесь</button>
+                <button id="videoAddSegment" class="btn small" type="button" title="Вернуть свободный участок">+ Интервал</button>
+                <button id="videoRemoveSegment" class="btn small" type="button" title="Убрать выбранный отрезок">− Отрезок</button>
+                <span id="videoSegmentsInfo" class="timeline-segments-info">1 / 1</span>
               </div>
             </div>
           </div>
 
           <div class="video-edit-controls">
+            <input id="videoMontageScrub" type="range" aria-label="Позиция в монтаже" min="0" max="1" step="0.01" value="0" hidden />
             <div class="video-controls-left">
-              <button id="videoPlayToggle" class="btn icon-btn" type="button" aria-label="Play or pause preview">▶</button>
+              <button id="videoPlayMontage" class="btn small" type="button" title="Воспроизвести весь монтаж с начала">▶ Монтаж</button>
+              <button id="videoPlayToggle" class="btn icon-btn" type="button" aria-label="Воспроизведение или пауза">▶</button>
               <div class="video-timecode"><span id="videoCurrentTime">00:00</span> / <span id="videoDuration">00:00</span></div>
             </div>
             <div class="video-controls-right">
-              <div class="video-tool-panels">
-                <div class="video-tool-panel" data-tool-panel="trim"></div>
-                <div class="video-tool-panel" data-tool-panel="crop" hidden>
-                  <div class="panel-controls">
-                    <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="16:9">16:9</button>
-                    <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="1:1">1:1</button>
-                    <button class="btn small video-crop-ratio-btn" type="button" data-crop-ratio="9:16">9:16</button>
-                  </div>
-                </div>
-                <div class="video-tool-panel" data-tool-panel="rotate" hidden>
-                  <div class="panel-controls">
-                    <button id="videoRotateCw" class="btn small" type="button">↻ 90°</button>
-                    <button id="videoRotateCcw" class="btn small" type="button">↺ 90°</button>
-                    <button id="videoRotateReset" class="btn small" type="button">Reset</button>
-                  </div>
-                </div>
-                <div class="video-tool-panel" data-tool-panel="flip" hidden>
-                  <div class="panel-controls">
-                    <button id="videoFlipH" class="btn small" type="button">↔ Flip H</button>
-                    <button id="videoFlipV" class="btn small" type="button">↕ Flip V</button>
-                    <button id="videoFlipReset" class="btn small" type="button">Reset</button>
-                  </div>
-                </div>
-                <div class="video-tool-panel" data-tool-panel="speed" hidden>
-                  <div class="panel-controls">
-                    <label class="video-speed-label">Speed <span id="videoSpeedValue">1.0x</span>
-                      <input id="videoSpeedRange" type="range" min="0.25" max="2" step="0.25" value="1" />
-                    </label>
-                  </div>
-                </div>
-              </div>
-              <label class="btn video-bottom-mute" title="Mute / Unmute">
-                <input id="videoMuteAudio" type="checkbox" hidden />
-                <span id="videoMuteLabel">Mute</span>
+              <select id="videoAudioTrack" class="video-overlay-select" aria-label="Звуковая дорожка клипа" hidden></select>
+              <label class="btn video-bottom-mute" title="Звук всего монтажа">
+                <input id="videoMuteAudio" type="checkbox" />
+                <span id="videoMuteLabel">Без звука</span>
               </label>
               <button id="videoModeVidcov" class="btn video-mode-btn" type="button">Vidcov</button>
-              <div class="video-episod-group" aria-label="Episod size">
-                <span class="video-episod-label">Episod:</span>
-                <button class="btn video-size-btn is-active" type="button" data-size-limit="10mb">10 MB</button>
-                <button class="btn video-size-btn" type="button" data-size-limit="20mb">20 MB</button>
-                <button class="btn video-size-btn" type="button" data-size-limit="30mb">30 MB</button>
+              <div class="video-episod-group" aria-label="Лимит размера Episod">
+                <span class="video-episod-label">Episod</span>
+                <button class="btn video-size-btn is-active" type="button" data-size-limit="10mb">до 10 МиБ</button>
+                <button class="btn video-size-btn" type="button" data-size-limit="20mb">до 20 МиБ</button>
+                <button class="btn video-size-btn" type="button" data-size-limit="30mb">до 30 МиБ</button>
               </div>
             </div>
           </div>
@@ -169,43 +184,43 @@
           <div class="sidebar-libraries">
             <div class="sidebar-section">
               <div class="sidebar-header">
-                <span data-i18n="Originals">Originals</span>
-                <button id="videoUploadBtn" class="btn small" type="button" data-i18n="Upload">Upload</button>
-                <button id="videoHistoryRefresh" class="btn small" type="button" data-i18n="Refresh">Refresh</button>
+                <span>Исходники</span>
+                <button id="videoUploadBtn" class="btn small" type="button">Загрузить</button>
+                <button id="videoHistoryRefresh" class="btn small" type="button">Обновить</button>
               </div>
               <div id="videoOriginalsList" class="video-list"></div>
             </div>
             <div class="sidebar-section video-column">
               <div class="sidebar-header">
-                <span data-i18n="Processed">Processed</span>
-                <button id="videoProcessedRefresh" class="btn small" type="button" data-i18n="Refresh">Refresh</button>
+                <span>Результаты</span>
+                <button id="videoProcessedRefresh" class="btn small" type="button">Обновить</button>
               </div>
               <div id="videoProcessedList" class="video-list"></div>
             </div>
           </div>
         </aside>
-        <input id="videoUploadInput" type="file" hidden />
-        <input id="videoOverlayInput" type="file" accept="image/png,image/webp,image/jpeg" hidden />
-        <div id="videoProcessingOverlay" class="video-processing-overlay" hidden>Processing…</div>
+        <input id="videoUploadInput" type="file" accept="video/*,.mov,.mkv,.webm,.m4v,.avi" hidden />
+        <input id="videoOverlayInput" type="file" accept="image/png,image/webp,image/jpeg,image/avif,image/heic,image/heif,.avif,.heic,.heif,.hif" hidden />
       </div>
+      <div id="videoTimelineAddMenu" class="timeline-add-menu" role="group" aria-labelledby="videoTimelineAddBtn" hidden></div>
       <div class="modal-footer video-footer">
         <div class="video-footer-left">
+          <button id="videoResetClip" class="btn" type="button">Сбросить клип</button>
           <button id="videoResetBtn" class="btn video-bottom-reset" type="button">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M3 12a9 9 0 1 0 3-6.708" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
               <path d="M3 4v4h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span data-i18n="Reset">Reset</span>
+            <span>Сбросить монтаж</span>
           </button>
         </div>
         <div id="videoStatusLine" class="video-status-line" aria-live="polite">
-          <div id="videoStatusText" class="video-status-text" data-i18n="Ready">Ready</div>
+          <div id="videoStatusText" class="video-status-text">Готово</div>
           <div class="video-status-track"><div id="videoStatusBar" class="video-status-bar"></div></div>
         </div>
         <div class="video-footer-right">
-          <button id="videoEditSave" class="btn primary video-process-btn" type="button" disabled data-i18n="Process">Process</button>
-          <input id="videoTargetSize" type="number" min="0.1" max="2048" step="0.1" value="10" hidden />
-          <button id="videoEditCancel" class="btn" type="button" hidden data-i18n="Close">Close</button>
+          <button id="videoEditSave" class="btn primary video-process-btn" type="button" disabled>Сделать</button>
+          <button id="videoCancelJob" class="btn" type="button" hidden>Отменить задачу</button>
         </div>
       </div>
     </div>

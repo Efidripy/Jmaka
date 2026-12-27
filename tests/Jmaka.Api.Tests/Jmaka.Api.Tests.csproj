@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Update="Fixtures/*.avif;Fixtures/*.heic" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/Jmaka.Api/Jmaka.Api.csproj" />
   </ItemGroup>
 </Project>

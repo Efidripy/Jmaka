@@ -1,4 +1,4 @@
-/* Jmaka frontend version: 0.5.3 */
+/* Jmaka frontend version: 0.6.0 */
 :root {
   /* Core surface tokens */
   --bg: #0b0f17;
@@ -562,6 +562,7 @@ button:focus-visible,
 }
 
 .okno-img-viewport {
+  touch-action: none;
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -589,6 +590,7 @@ button:focus-visible,
 /* .oknofix-handle (старые ручки изменения ширины) больше не используются */
 
 .oknoscale-handle {
+  touch-action: none;
   position: absolute;
   top: 50%;
   width: 10px;
@@ -607,6 +609,14 @@ button:focus-visible,
 
 .oknoscale-handle.right {
   right: -5px;
+}
+
+#oknoScaleCard {
+  overflow: visible;
+}
+
+#oknoScaleImgViewport {
+  border-radius: inherit;
 }
 
 .okno-stage:hover .oknoscale-handle {
@@ -1054,6 +1064,8 @@ button:focus-visible,
 }
 
 .crop-stage {
+  touch-action: none;
+  user-select: none;
   position: relative;
   width: 100%;
   max-width: 800px;
@@ -1063,16 +1075,14 @@ button:focus-visible,
   background: rgba(0,0,0,0.25);
   border-radius: 12px;
   overflow: hidden;
-  /* центрируем содержимое и даём img занять всю область, а object-fit сделает contain */
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .crop-img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain; /* авто-fit по вертикали или горизонтали, чтобы вся картинка влезала */
+  flex: none;
+  pointer-events: none;
   user-select: none;
   -webkit-user-drag: none;
   transform-origin: center center;
@@ -1095,6 +1105,14 @@ button:focus-visible,
   border: 2px solid rgba(17, 24, 39, 0.95);
 }
 
+/* Увеличиваем область захвата, сохраняя видимый размер ручек. */
+.crop-handle::after,
+.oknoscale-handle::after {
+  content: "";
+  position: absolute;
+  inset: -9px;
+}
+
 .crop-handle.tl { left: -6px; top: -6px; cursor: nwse-resize; }
 .crop-handle.br { right: -6px; bottom: -6px; cursor: nwse-resize; }
 .crop-handle.tr { right: -6px; top: -6px; cursor: nesw-resize; }
@@ -1102,6 +1120,7 @@ button:focus-visible,
 
 .modal-footer {
   display: flex;
+  flex-shrink: 0;
   gap: 12px;
   align-items: center;
   justify-content: space-between;
@@ -1115,11 +1134,34 @@ button:focus-visible,
   color: var(--muted);
 }
 
+.crop-controls,
+.crop-rotate,
 .aspect-buttons {
-  margin-top: 8px;
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
+}
+
+.crop-controls {
+  margin-top: 8px;
+  gap: 10px;
+}
+
+.crop-controls .btn {
+  min-height: 36px;
+  padding: 6px 9px;
+}
+
+.crop-rotate svg {
+  display: block;
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .btn.aspect-btn {
@@ -1129,7 +1171,8 @@ button:focus-visible,
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
-.btn.aspect-btn.is-active {
+.btn.aspect-btn.is-active,
+#cropFull[aria-pressed="true"] {
   border-color: rgba(96, 165, 250, 0.85);
   background: rgba(96, 165, 250, 0.18);
 }
@@ -1272,11 +1315,40 @@ button:focus-visible,
 
 .crop-card .modal-body {
   padding: 10px 12px;
+  display: flex;
+  overflow: hidden;
+}
+
+.crop-card .crop-stage {
+  max-height: 100%;
+  min-height: 0;
+  height: auto;
+  aspect-ratio: 800 / 495;
+  max-block-size: min(60vh, 640px);
+}
+
+@media (max-width: 640px) {
+  .crop-card .modal-body {
+    height: 55vh;
+  }
+
+  .crop-controls .aspect-buttons {
+    display: contents;
+  }
+
+  .crop-controls {
+    gap: 6px;
+  }
+
+  .crop-card .modal-actions .btn,
+  .split-card .modal-actions .btn {
+    flex: 1;
+  }
 }
 
 /* Avoid nested scrolling; instead, shrink content via responsive sizes */
 .split-card .modal-body {
-  overflow: hidden;
+  overflow: auto;
 }
 
 @media (max-height: 900px) {
@@ -1302,7 +1374,7 @@ button:focus-visible,
 
 .split-controls {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -1320,7 +1392,8 @@ button:focus-visible,
 }
 
 .split-target {
-  flex: 0 0 auto;
+  flex: 0 1 110px;
+  min-width: 0;
   width: 110px;
   padding: 8px;
   border-radius: 12px;
@@ -1418,13 +1491,12 @@ button:focus-visible,
 .split-stage {
   position: relative;
   /* Keep stage inside viewport: limit height, keep 16:9 */
-  height: clamp(200px, 38vh, 460px);
+  height: auto;
   width: min(100%, calc(clamp(200px, 38vh, 460px) * 16 / 9));
   margin: 0 auto;
   aspect-ratio: 16 / 9;
-  /* фон рабочей области: 50% серого, чтобы было видно, где нет картинки */
-  background: #808080;
-  border: 1px solid var(--border);
+  background: #000;
+  outline: 1px solid var(--border);
   border-radius: 10px;
   overflow: hidden;
   display: block;
@@ -1441,12 +1513,12 @@ button:focus-visible,
 
 .split-half.left {
   left: 0;
-  width: calc(50% - 3.5px);
+  width: calc(100% * 636 / 1280);
 }
 
 .split-half.right {
   right: 0;
-  width: calc(50% - 3.5px);
+  width: calc(100% * 637 / 1280);
 }
 
 /* center divider (Split 2) */
@@ -1455,9 +1527,8 @@ button:focus-visible,
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 50%;
-  width: 7px;
-  transform: translateX(-50%);
+  left: calc(100% * 636 / 1280);
+  width: calc(100% * 7 / 1280);
   background: rgba(255,255,255,0.95);
   z-index: 3;
   pointer-events: none;
@@ -1465,7 +1536,7 @@ button:focus-visible,
 
 /* Split3: two dividers + three equal panels */
 .split3-stage {
-  --split3-divider: 7px;
+  --split3-divider: calc(100% * 7 / 1280);
   --split3-gaps: calc(var(--split3-divider) * 2);
   --split3-third: calc((100% - var(--split3-gaps)) / 3);
 }
@@ -1518,6 +1589,7 @@ button:focus-visible,
 }
 
 .split-item {
+  touch-action: none;
   position: absolute;
   left: 0;
   top: 0;

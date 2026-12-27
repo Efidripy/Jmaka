@@ -19,7 +19,7 @@
         <!-- Logo at the top -->
         <div class="ascii-logo-container">
           <pre id="asciiArt" class="ascii-art"></pre>
-          <span class="version-badge" data-version>v0.5.3</span>
+          <span class="version-badge" data-version>v0.6.0</span>
         </div>
 
         <!-- Upload button and languages HORIZONTALLY -->
@@ -75,7 +75,7 @@
         <button id="helpBtn" class="help-btn" type="button" aria-label="Help" data-i18n-aria-label="Help">?</button>
       </div>
 
-      <input id="fileInput" class="file-input" type="file" accept="image/*" multiple />
+      <input id="fileInput" class="file-input" type="file" accept="image/*,image/avif,image/heic,image/heif,.avif,.heic,.heif,.hif" multiple />
       <input id="videoInput" class="file-input" type="file" accept="video/*" hidden />
     </section>
 
@@ -121,7 +121,7 @@
     <pre id="result" class="result" role="status" aria-live="polite" aria-label="Result" data-i18n-aria-label="Result" hidden></pre>
     
     <footer style="text-align: center; padding: 10px; font-size: 11px; color: #64748b; opacity: 0.7;">
-      Jmaka v<span data-version>0.5.3</span>
+      Jmaka v<span data-version>0.6.0</span>
     </footer>
   </main>
 
@@ -207,7 +207,8 @@
           <section class="help-section">
             <h3 data-i18n="Quick start">Quick start</h3>
             <ul>
-              <li data-i18n="Press the disk button, drag files, or paste an image from clipboard (Ctrl+V).">Press the disk button, drag files, or paste an image from clipboard (Ctrl+V).</li>
+              <li data-i18n="Click the disk button, drag files, or paste an image from clipboard (Ctrl+V).">Click the disk button, drag files, or paste an image from clipboard (Ctrl+V).</li>
+              <li>Одиночные фото AVIF, HEIC и HEIF сохраняются в JPEG.</li>
               <li data-i18n="Choose language in the top-right corner: Russian, English, or Spanish.">Choose language in the top-right corner: Russian, English, or Spanish.</li>
               <li data-i18n="Clicking a table row makes it active for all tools.">Clicking a table row makes it active for all tools.</li>
             </ul>
@@ -217,7 +218,7 @@
             <h3 data-i18n="Files and tables">Files and tables</h3>
             <ul>
               <li data-i18n="Left: Original / Crop / sizes 1280, 1920, 2440.">Left: Original / Crop / sizes 1280, 1920, 2440.</li>
-              <li data-i18n="Right: Split, Split3, OknoFix, OknoScale, Edit, and Video Edit history.">Right: Split, Split3, OknoFix, OknoScale, Edit, and Video Edit history.</li>
+              <li data-i18n="Right: history of Split, Split3, OknoFix, OknoScale, Edit, and Video Edit.">Right: history of Split, Split3, OknoFix, OknoScale, Edit, and Video Edit.</li>
               <li data-i18n="Any result can be opened, downloaded, or deleted.">Any result can be opened, downloaded, or deleted.</li>
             </ul>
           </section>
@@ -225,32 +226,31 @@
           <section class="help-section">
             <h3 data-i18n="Image tools">Image tools</h3>
             <ul>
-              <li><strong>Crop</strong> <span data-i18n="— crop original image (1:1, 2:3, 16:9).">— crop original image (1:1, 2:3, 16:9).</span></li>
-              <li><strong>Split / Split3</strong> <span data-i18n="— compose 2 or 3 images into 1280×720 with white dividers.">— compose 2 or 3 images into 1280×720 with white dividers.</span></li>
-              <li><strong>OknoFix / OknoScale</strong> <span data-i18n="— vertical cards with positioning and scale by template.">— vertical cards with positioning and scale by template.</span></li>
-              <li><strong>Edit</strong> <span data-i18n="— fine tuning of color, light, detail and effects, saved as a new file.">— fine tuning of color, light, detail and effects, saved as a new file.</span></li>
+              <li><strong>Crop</strong> <span>— поворот на 90° в обе стороны и кадрирование исходника.</span></li>
+              <li><strong>Split / Split3</strong> <span data-i18n="— combine 2 or 3 images into 1280×720 with white dividers.">— combine 2 or 3 images into 1280×720 with white dividers.</span></li>
+              <li><strong>OknoFix / OknoScale</strong> <span data-i18n="— vertical cards with positioning and scaling for template.">— vertical cards with positioning and scaling for template.</span></li>
+              <li><strong>Edit</strong> <span data-i18n="— fine adjustments of color, light, details, and effects, saving as a new file.">— fine adjustments of color, light, details, and effects, saving as a new file.</span></li>
             </ul>
           </section>
 
           <section class="help-section">
-            <h3>Video Edit</h3>
+            <h3>Видеоредактор</h3>
             <ul>
-              <li data-i18n="Trim with multiple segments, Crop, Rotate, Flip, Speed, Mute and Reset.">Trim with multiple segments, Crop, Rotate, Flip, Speed, Mute and Reset.</li>
-              <li data-i18n="Merge multiple originals into one result: add clips with the '+' button at the end of timeline.">Merge multiple originals into one result: add clips with the '+' button at the end of timeline.</li>
-              <li data-i18n="Each clip can have its own segments and vertical offset in preview.">Each clip can have its own segments and vertical offset in preview.</li>
-              <li data-i18n="Vertical position is stored separately for Vidcov and Episod modes (10/20/30 MB).">Vertical position is stored separately for Vidcov and Episod modes (10/20/30 MB).</li>
-              <li data-i18n="Overlay Upload: upload PNG/WebP/JPEG template over video.">Overlay Upload: upload PNG/WebP/JPEG template over video.</li>
-              <li data-i18n="Vidcov mode and quick size limit selection (Episod 10/20/30 MB).">Vidcov mode and quick size limit selection (Episod 10/20/30 MB).</li>
-              <li data-i18n="Processing statuses show queue, progress and remaining time.">Processing statuses show queue, progress and remaining time.</li>
+              <li>Первый исходник создаёт монтаж. Следующие клипы добавляйте кнопкой «+» на таймлайне.</li>
+              <li>Выберите точку и нажмите «Разрезать здесь». Перетащите границы или уберите ненужный отрезок.</li>
+              <li>В окне «Кадр» выберите формат всего монтажа. Положение, масштаб, поворот, отражение, скорость и дорожка настраиваются для каждого клипа.</li>
+              <li>«Монтаж» воспроизводит все выбранные отрезки подряд. «Исходник» показывает файл без правок.</li>
+              <li>Vidcov отключает звук. Для Episod выберите предел 10, 20 или 30 МиБ. Оценка размера появится в заголовке.</li>
+              <li>Закрытие окна не отменяет задачу. Откройте редактор снова, чтобы увидеть результат или отменить обработку.</li>
+              <li>Шаблоны для видео поддерживают PNG, WebP, JPEG, AVIF, HEIC и HEIF.</li>
             </ul>
           </section>
 
           <section class="help-section help-section-wide">
-            <h3 data-i18n="Useful details">Useful details</h3>
+            <h3 data-i18n="Useful tips">Useful tips</h3>
             <ul>
-              <li data-i18n="Old records and files are cleaned automatically by retention period.">Old records and files are cleaned automatically by retention period.</li>
-              <li data-i18n="If processing has just finished, press Refresh in Video Edit or refresh results list.">If processing has just finished, press Refresh in Video Edit or refresh results list.</li>
-              <li data-i18n="Delete button removes the record and related files permanently.">Delete button removes the record and related files permanently.</li>
+              <li data-i18n="Old records and files are auto-cleaned by retention period.">Old records and files are auto-cleaned by retention period.</li>
+              <li data-i18n="Delete button permanently removes record and related files.">Delete button permanently removes record and related files.</li>
             </ul>
           </section>
         </div>

@@ -1,10 +1,8 @@
-const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { chromium } = require("playwright");
+const { withTestApp } = require("./test-app");
 
-const OUT_DIR = path.resolve(__dirname, "artifacts", "ui-matrix");
-const BASE_URL = "http://127.0.0.1:5189";
+const OUT_DIR = path.resolve(process.env.JMAKA_UI_ARTIFACTS || path.join(__dirname, "artifacts"), "ui-matrix");
 
 const viewports = [
   { name: "desktop-1440x900", width: 1440, height: 900 },
@@ -17,39 +15,36 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function wait(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForServer(url, timeoutMs = 60000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    try {
-      const res = await fetch(url, { method: "GET" });
-      if (res.ok) return;
-    } catch {}
-    await wait(500);
-  }
-  throw new Error(`Server did not start in ${timeoutMs}ms`);
-}
-
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-async function captureForViewport(browser, vp) {
-  const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+async function captureForViewport(browser, url, vp) {
+  const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, timezoneId: "UTC" });
   const page = await ctx.newPage();
+  page.setDefaultTimeout(8000);
+  // Only the visual matrix fixes the random logo and upload dates across captures.
+  await page.addInitScript(() => { Math.random = () => 0.25; });
+  await page.route("**/history", async route => {
+    const response = await route.fetch();
+    assert(response.ok(), `${vp.name}: history returned ${response.status()}`);
+    const rows = await response.json();
+    rows.forEach((row, i) => { row.createdAt = new Date(Date.UTC(2026, 0, 1, 12, 0, 30 - i)).toISOString(); });
+    await route.fulfill({ response, json: rows });
+  }, { times: 1 });
   const consoleErrors = [];
   const pageErrors = [];
   page.on("console", (msg) => {
     if (msg.type() === "error") consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => pageErrors.push(String(err)));
-  await page.goto(BASE_URL, { waitUntil: "networkidle" });
-  await wait(600);
+  await page.goto(url, { waitUntil: "networkidle" });
+  await page.waitForSelector("#filesTbody tr.is-active");
 
-  await page.screenshot({ path: path.join(OUT_DIR, `${vp.name}-main.png`), fullPage: true });
+  const capture = name => page.screenshot({
+    path: path.join(OUT_DIR, `${vp.name}-${name}.png`), fullPage: true, animations: "disabled"
+  });
+  await capture("main");
 
   const modalButtons = [
     { id: "#cropToolBtn", shot: "crop" },
@@ -62,24 +57,19 @@ async function captureForViewport(browser, vp) {
   ];
 
   for (const item of modalButtons) {
-    await page.keyboard.press("Escape");
-    await wait(150);
     const btn = page.locator(item.id).first();
-    if ((await btn.count()) === 0) continue;
-    if (!(await btn.isEnabled())) continue;
+    assert(await btn.isEnabled(), `${vp.name}/${item.shot}: tool unavailable`);
     await btn.focus();
-    await btn.click({ force: true });
-    await wait(450);
+    await btn.click();
     const modal = page.locator('.modal:not([hidden])').first();
+    await modal.waitFor();
+    if (item.shot === "imageedit") await page.waitForSelector("#imageEditTopList [data-id]");
+    else if (item.shot !== "videoedit") await modal.locator(".modal-actions .primary:enabled").waitFor();
     assert((await modal.count()) === 1, `${vp.name}/${item.shot}: modal did not open`);
     const dialog = modal.locator('[role="dialog"]').first();
     assert((await dialog.count()) === 1, `${vp.name}/${item.shot}: missing dialog role`);
     assert((await dialog.getAttribute('aria-modal')) === 'true', `${vp.name}/${item.shot}: missing aria-modal`);
-    const activeInside = await page.evaluate(() => {
-      const openModal = document.querySelector('.modal:not([hidden]) [role="dialog"]');
-      return !!openModal && openModal.contains(document.activeElement);
-    });
-    assert(activeInside, `${vp.name}/${item.shot}: focus did not enter dialog`);
+    await dialog.locator(":scope:focus-within").waitFor();
 
     await page.keyboard.press('Tab');
     const trapped = await page.evaluate(() => {
@@ -98,7 +88,21 @@ async function captureForViewport(browser, vp) {
     assert(overflow.document <= 1, `${vp.name}/${item.shot}: document horizontal overflow ${overflow.document}px`);
     assert(overflow.modal <= 1, `${vp.name}/${item.shot}: modal horizontal overflow ${overflow.modal}px`);
 
+    const clipped = await dialog.evaluate(card => {
+      const bounds = card.getBoundingClientRect();
+      const controls = card.querySelectorAll(".modal-footer button:not([hidden]), .split-target, .split-stage, .crop-stage");
+      return [...controls].filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.width && (r.left < bounds.left - 1 || r.right > bounds.right + 1 ||
+          r.top < bounds.top - 1 || r.bottom > bounds.bottom + 1);
+      }).map(el => el.id);
+    });
+    assert(!clipped.length, `${vp.name}/${item.shot}: clipped controls ${clipped}`);
+
     if (item.shot === 'videoedit') {
+      const stage = await dialog.locator(".video-preview-stage").boundingBox();
+      assert(stage && stage.height > 100 && Math.abs(stage.width / stage.height - 16 / 9) < 0.03,
+        `${vp.name}: invalid video viewport ${JSON.stringify(stage)}`);
       const footerGeometry = await page.evaluate(() => {
         const footer = document.querySelector('#videoEditModal .video-footer');
         const process = document.querySelector('#videoEditSave');
@@ -132,11 +136,11 @@ async function captureForViewport(browser, vp) {
         && footerGeometry.process.right <= footerGeometry.viewportWidth + 1;
       assert(footerVisible, `${vp.name}/videoedit: footer or Process control is clipped: ${JSON.stringify(footerGeometry)}`);
     }
-    await page.screenshot({ path: path.join(OUT_DIR, `${vp.name}-${item.shot}.png`), fullPage: true });
+    await capture(item.shot);
     await page.keyboard.press("Escape");
-    await wait(250);
+    await modal.waitFor({ state: "hidden" });
     assert((await page.locator('.modal:not([hidden])').count()) === 0, `${vp.name}/${item.shot}: Escape did not close modal`);
-    assert(await btn.evaluate((el) => document.activeElement === el), `${vp.name}/${item.shot}: focus did not return to trigger`);
+    await page.locator(`${item.id}:focus`).waitFor();
   }
 
   assert(consoleErrors.length === 0, `${vp.name}: console errors: ${consoleErrors.join(' | ')}`);
@@ -147,41 +151,10 @@ async function captureForViewport(browser, vp) {
 
 async function main() {
   ensureDir(OUT_DIR);
-  let app = null;
-
-  try {
-    try {
-      await waitForServer(`${BASE_URL}/api/version`, 2500);
-    } catch {
-      app = spawn(
-        "dotnet",
-        ["run", "--project", "src/Jmaka.Api", "--launch-profile", "http"],
-        {
-          cwd: path.resolve(__dirname, "..", ".."),
-          stdio: "inherit",
-          shell: true,
-        }
-      );
-      await waitForServer(`${BASE_URL}/api/version`);
-    }
-    let browser;
-    try {
-      browser = await chromium.launch({ headless: true });
-    } catch (err) {
-      const message = String(err && err.message ? err.message : err);
-      if (!message.includes("Executable doesn't exist")) throw err;
-      browser = await chromium.launch({ headless: true, channel: "chrome" });
-    }
-    for (const vp of viewports) {
-      await captureForViewport(browser, vp);
-    }
-    await browser.close();
-    console.log(`UI matrix done: ${OUT_DIR}`);
-  } finally {
-    if (app && !app.killed) {
-      app.kill("SIGTERM");
-    }
+  for (const vp of viewports) {
+    await withTestApp(({ browser, url }) => captureForViewport(browser, url, vp));
   }
+  console.log(`UI matrix done: ${OUT_DIR}`);
 }
 
 main().catch((err) => {

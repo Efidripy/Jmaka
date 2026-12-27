@@ -26,16 +26,34 @@ jobs:
       - name: Restore
         run: dotnet restore
 
-      - name: Vulnerability audit
-        shell: bash
-        run: bash .github/scripts/nuget-audit.sh
-
       - name: Build
         run: dotnet build Jmaka.slnx -c Release --no-restore
+
+      - name: Install media tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg shellcheck
 
       - name: Test
         run: dotnet test Jmaka.slnx -c Release --no-build --no-restore
 
       - name: Smoke
         shell: pwsh
-        run: ./tests/smoke-api-version.ps1
+        run: |
+          ./tests/smoke-api-version.ps1
+          ./tests/deploy-safety-contract.ps1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check image and video tools in Chromium
+        working-directory: tests/ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm test
+          npm run video
+
+      - name: Vulnerability audit
+        if: always()
+        shell: bash
+        run: bash .github/scripts/nuget-audit.sh

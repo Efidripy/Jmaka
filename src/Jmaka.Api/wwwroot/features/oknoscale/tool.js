@@ -1,12 +1,75 @@
 // ----- OknoScale geometry helpers -----
 
-function getPointerPosInOknoScaleStage(e) {
-  if (!oknoScaleStage) return { x: 0, y: 0 };
-  const r = oknoScaleStage.getBoundingClientRect();
-  return {
-    x: e.clientX - r.left,
-    y: e.clientY - r.top
+function placeOknoImage(state, element, win, image, factor = 1) {
+  if (!image.w || !image.h || !win.w || !win.h) return;
+  const cx = win.x + win.w / 2;
+  const cy = win.y + win.h / 2;
+  const scale = Math.max(factor, win.w / image.w, win.h / image.h);
+  const w = image.w * scale;
+  const h = image.h * scale;
+  const x = Math.min(win.x, Math.max(win.x + win.w - w, cx + (image.x - cx) * scale));
+  const y = Math.min(win.y, Math.max(win.y + win.h - h, cy + (image.y - cy) * scale));
+  state.img = { x, y, w, h };
+  Object.assign(element.style, { width: `${w}px`, height: `${h}px`, left: `${x}px`, top: `${y}px` });
+}
+
+function fitOknoImage(state, element, win) {
+  const { natW: w, natH: h } = state;
+  placeOknoImage(state, element, win, { x: win.x + (win.w - w) / 2, y: win.y + (win.h - h) / 2, w, h }, 0);
+}
+
+function wireOknoImage(state, card, viewport, element, getWindow, zoomIn, zoomOut) {
+  const zoom = factor => {
+    if (state.open && !state.busy && state.natW) placeOknoImage(state, element, getWindow(), state.img, factor);
   };
+  zoomIn?.addEventListener('click', () => zoom(1.12));
+  zoomOut?.addEventListener('click', () => zoom(0.9));
+  viewport.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoom(e.deltaY < 0 ? 1.08 : 0.93);
+  }, { passive: false });
+  wireImageDrag(viewport, state, e => {
+    if (!state.natW) return;
+    const rect = card.getBoundingClientRect();
+    const img = state.img;
+    const edge = detectEdgeHandle(e.clientX - rect.left - img.x, e.clientY - rect.top - img.y, img.w, img.h, 12);
+    return { type: edge.handle ? 'img-scale' : 'img-move', x: e.clientX, y: e.clientY, img };
+  }, (e, action) => {
+    const dy = e.clientY - action.y;
+    if (action.type === 'img-scale') {
+      placeOknoImage(state, element, getWindow(), action.img, Math.max(0.2, Math.min(5, 1 - dy * 0.003)));
+    } else {
+      const img = action.img;
+      placeOknoImage(state, element, getWindow(), { ...img, x: img.x + e.clientX - action.x, y: img.y + dy });
+    }
+  });
+}
+
+function oknoSelection(state, win) {
+  const img = state.img;
+  const scale = img.w / state.natW;
+  return {
+    storedName: state.storedName,
+    x: (win.x - img.x) / scale,
+    y: (win.y - img.y) / scale,
+    w: win.w / scale,
+    h: win.h / scale
+  };
+}
+
+function reflowOkno(state, element, getWindow, layout) {
+  if (!state.open || !state.window.h) return;
+  state.action = null;
+  const before = getWindow();
+  layout();
+  const after = getWindow();
+  if (!before.h || !after.h || !state.natW) return;
+  const k = after.h / before.h;
+  const img = state.img;
+  placeOknoImage(state, element, after, {
+    x: after.x + (img.x - before.x) * k, y: after.y + (img.y - before.y) * k,
+    w: img.w * k, h: img.h * k
+  });
 }
 
 const OKNOSCALE_ASPECT = 16 / 9; // базовое соотношение карточки
@@ -46,6 +109,7 @@ function updateOknoScaleWindowLayout() {
 
   oknoScaleCard.style.width = `${w}px`;
   oknoScaleCard.style.height = `${h}px`;
+  oknoScaleCard.style.borderRadius = `${stageRect.width * 8 / 1920}px`;
   oknoScaleCard.style.left = `${left}px`;
   oknoScaleCard.style.top = `${top}px`;
 }
@@ -58,42 +122,18 @@ function getOknoScaleWindowRectInCard() {
   return { x: 0, y: 0, w: cardRect.width, h: cardRect.height };
 }
 
-function layoutOknoScaleImageCover() {
-  if (!oknoScaleCard || !oknoScaleImg || !oknoScaleState.natW || !oknoScaleState.natH) return;
-  const win = getOknoScaleWindowRectInCard();
-  const winW = win.w;
-  const winH = win.h;
-  if (!winW || !winH) return;
-
-  const scale = winH / oknoScaleState.natH;
-  const w = oknoScaleState.natW * scale;
-  const h = winH;
-
-  const centerX = win.x + winW / 2;
-  const centerY = win.y + winH / 2;
-  const x0 = centerX - w / 2;
-  const y0 = centerY - h / 2;
-
-  const clamped = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-  oknoScaleState.img = clamped;
-
-  oknoScaleImg.style.width = `${clamped.w}px`;
-  oknoScaleImg.style.height = `${clamped.h}px`;
-  oknoScaleImg.style.left = `${clamped.x}px`;
-  oknoScaleImg.style.top = `${clamped.y}px`;
-}
-
 function openOknoScaleModal() {
   if (!oknoScaleModal || !oknoScaleStage || !oknoScaleCard || !oknoScaleImgViewport || !oknoScaleImg) return;
 
   if (!lastUpload || !lastUpload.storedName || !lastUpload.originalRelativePath) {
     if (oknoScaleHint) {
-      oknoScaleHint.textContent = t('selectFilesRowFirst');
+      oknoScaleHint.textContent = t('Выберите строку в таблице файлов, затем откройте OknoScale.');
     }
     return;
   }
 
   oknoScaleState.open = true;
+  oknoScaleState.natW = oknoScaleState.natH = 0;
   oknoScaleState.storedName = lastUpload.storedName;
   // Для OknoScale в превью всегда используем исходник upload-original/<storedName>,
   // а не обрезанный upload/*.
@@ -104,7 +144,7 @@ function openOknoScaleModal() {
   if (oknoScaleApplyBtn) oknoScaleApplyBtn.disabled = true;
 
   if (oknoScaleHint) {
-    oknoScaleHint.textContent = t('moveScaleUnderWindowResizable');
+    oknoScaleHint.textContent = t('Двигайте и масштабируйте картинку под окном. Ширину окна можно менять ручками слева/справа.');
   }
 
   layoutOknoScaleWindowInitial();
@@ -112,10 +152,13 @@ function openOknoScaleModal() {
   oknoScaleImg.onload = () => {
     oknoScaleState.natW = oknoScaleImg.naturalWidth || 0;
     oknoScaleState.natH = oknoScaleImg.naturalHeight || 0;
-    layoutOknoScaleImageCover();
+    fitOknoImage(oknoScaleState, oknoScaleImg, getOknoScaleWindowRectInCard());
     if (oknoScaleApplyBtn) oknoScaleApplyBtn.disabled = false;
   };
 
+  oknoScaleImg.onerror = () => {
+    if (oknoScaleHint) oknoScaleHint.textContent = t('loadError');
+  };
   oknoScaleImg.src = oknoScaleState.url;
   oknoScaleImg.alt = lastUpload.originalName || lastUpload.storedName || '';
 }
@@ -124,8 +167,11 @@ function closeOknoScaleModal() {
   if (!oknoScaleModal) return;
   oknoScaleModal.hidden = true;
   oknoScaleState.open = false;
+  oknoScaleState.busy?.abort();
+  oknoScaleState.busy = null;
   oknoScaleState.action = null;
   if (oknoScaleImg) {
+    oknoScaleImg.onload = oknoScaleImg.onerror = null;
     oknoScaleImg.removeAttribute('src');
     oknoScaleImg.alt = '';
   }
@@ -143,42 +189,8 @@ function wireOknoScaleUI() {
     });
   }
 
-  const oknoScaleZoomByFactor = (factor) => {
-    if (!oknoScaleState.open || !oknoScaleCard || !oknoScaleImg || !oknoScaleState.img) return;
-    const rect = oknoScaleCard.getBoundingClientRect();
-    const win = getOknoScaleWindowRectInCard();
-    const winW = win.w;
-    const winH = win.h;
-    if (!winW || !winH) return;
-
-    const img0 = oknoScaleState.img;
-    let f = factor;
-    f = Math.max(0.2, Math.min(5, f));
-
-    let w = img0.w * f;
-    let h = img0.h * f;
-
-    const minScale = winH / img0.h;
-    if (f < minScale) {
-      w = img0.w * minScale;
-      h = img0.h * minScale;
-    }
-
-    const centerX = rect.left + win.x + winW / 2;
-    const centerY = rect.top + win.y + winH / 2;
-    const cx = centerX - rect.left;
-    const cy = centerY - rect.top;
-
-    const x0 = cx - (w / img0.w) * (centerX - (rect.left + img0.x));
-    const y0 = cy - (h / img0.h) * (centerY - (rect.top + img0.y));
-
-    const img1 = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-    oknoScaleState.img = img1;
-    oknoScaleImg.style.width = `${img1.w}px`;
-    oknoScaleImg.style.height = `${img1.h}px`;
-    oknoScaleImg.style.left = `${img1.x}px`;
-    oknoScaleImg.style.top = `${img1.y}px`;
-  };
+  wireOknoImage(oknoScaleState, oknoScaleCard, oknoScaleImgViewport, oknoScaleImg,
+    getOknoScaleWindowRectInCard, oknoScaleZoomInBtn, oknoScaleZoomOutBtn);
 
   const close = (e) => {
     if (e) {
@@ -198,271 +210,40 @@ function wireOknoScaleUI() {
     }
   });
 
-  if (oknoScaleZoomInBtn) {
-    oknoScaleZoomInBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      oknoScaleZoomByFactor(1.12);
-    });
-  }
-
-  if (oknoScaleZoomOutBtn) {
-    oknoScaleZoomOutBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      oknoScaleZoomByFactor(0.9);
-    });
-  }
-
-  // Изменение ширины окна ручками (симметрично от центра)
-  oknoScaleStage.addEventListener('pointerdown', (e) => {
-    if (!oknoScaleState.open) return;
-    const t = e.target;
-    const side = t && t.dataset ? t.dataset.side : null;
-    if (!side) return;
-
-    oknoScaleState.action = {
-      type: 'window-resize',
-      side,
-      startX: e.clientX,
-      startW: oknoScaleState.window.w
+  wireImageDrag(oknoScaleStage, oknoScaleState, e => {
+    const side = e.target.dataset.side;
+    if (!side || !oknoScaleState.natW) return;
+    return {
+      type: 'window-resize', side, startX: e.clientX,
+      startW: getOknoScaleWindowRectInCard().w, startImg: oknoScaleState.img
     };
-
-    try { oknoScaleStage.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-    e.preventDefault();
-  });
-
-  oknoScaleStage.addEventListener('pointermove', (e) => {
-    if (!oknoScaleState.open || !oknoScaleState.action) return;
-    const action = oknoScaleState.action;
+  }, (e, action) => {
     if (action.type !== 'window-resize') return;
-
-    const stageRect = oknoScaleStage.getBoundingClientRect();
-    if (!stageRect.width) return;
-
-    const dx = e.clientX - action.startX;
-    let dw = dx * 2;
-    if (action.side === 'left') {
-      dw = -dx * 2;
-    }
-
-    const minW = stageRect.width * 0.2;
-    const maxW = stageRect.width * 0.95;
-    let newW = action.startW + dw;
-    if (newW < minW) newW = minW;
-    if (newW > maxW) newW = maxW;
-
-    oknoScaleState.window.w = newW;
+    const width = oknoScaleStage.getBoundingClientRect().width;
+    const delta = (e.clientX - action.startX) * (action.side === 'left' ? -2 : 2);
+    oknoScaleState.window.w = Math.max(width * 0.2, Math.min(width * 0.95, action.startW + delta));
     updateOknoScaleWindowLayout();
-    layoutOknoScaleImageCover();
+    const win = getOknoScaleWindowRectInCard();
+    // Левый край окна смещается на половину изменения ширины. Фото остаётся на месте.
+    const img = action.startImg;
+    placeOknoImage(oknoScaleState, oknoScaleImg, win, { ...img, x: img.x + (win.w - action.startW) / 2 });
   });
 
-  const endWindowResize = (e) => {
-    if (!oknoScaleState.action || oknoScaleState.action.type !== 'window-resize') return;
-    oknoScaleState.action = null;
-    try { oknoScaleStage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-  };
-
-  oknoScaleStage.addEventListener('pointerup', endWindowResize);
-  oknoScaleStage.addEventListener('pointercancel', endWindowResize);
-
-  // Панорамирование/zoom изображения внутри окна
-  if (oknoScaleImgViewport) {
-    oknoScaleImgViewport.addEventListener('wheel', (e) => {
-      if (!oknoScaleState.open) return;
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.93;
-      oknoScaleZoomByFactor(factor);
-    });
-
-    oknoScaleImgViewport.addEventListener('pointerdown', (e) => {
-      if (!oknoScaleState.open) return;
-      if (!oknoScaleCard) return;
-
-      const rect = oknoScaleCard.getBoundingClientRect();
-      const win = getOknoScaleWindowRectInCard();
-      const winW = win.w;
-      const winH = win.h;
-      const cx = rect.left + win.x + winW / 2;
-      const cy = rect.top + win.y + winH / 2;
-
-      const img = oknoScaleState.img;
-      const localX = e.clientX - (rect.left + img.x);
-      const localY = e.clientY - (rect.top + img.y);
-      const edgeInfo = detectEdgeHandle(localX, localY, img.w, img.h, 12);
-
-      if (edgeInfo.handle) {
-        oknoScaleState.action = {
-          type: 'img-scale',
-          handle: edgeInfo.handle,
-          startPointerX: e.clientX,
-          startPointerY: e.clientY,
-          startImg: { ...img },
-          centerX: cx,
-          centerY: cy
-        };
-      } else {
-        oknoScaleState.action = {
-          type: 'img-move',
-          startPointerX: e.clientX,
-          startPointerY: e.clientY,
-          startX: img.x,
-          startY: img.y
-        };
-      }
-
-      try { oknoScaleImgViewport.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      e.preventDefault();
-    });
-
-    oknoScaleImgViewport.addEventListener('pointermove', (e) => {
-      if (!oknoScaleState.open || !oknoScaleState.action) return;
-
-      const action = oknoScaleState.action;
-
-      if (action.type === 'img-move') {
-        const dx = e.clientX - action.startPointerX;
-        const dy = e.clientY - action.startPointerY;
-
-        const win = getOknoScaleWindowRectInCard();
-        const img0 = oknoScaleState.img;
-        const tentative = {
-          x: action.startX + dx,
-          y: action.startY + dy,
-          w: img0.w,
-          h: img0.h
-        };
-
-        const img1 = clampImageToWindow(tentative, win);
-        oknoScaleState.img = img1;
-        oknoScaleImg.style.left = `${img1.x}px`;
-        oknoScaleImg.style.top = `${img1.y}px`;
-        return;
-      }
-
-      if (action.type === 'img-scale') {
-        if (!oknoScaleCard) return;
-        const rect = oknoScaleCard.getBoundingClientRect();
-        const win = getOknoScaleWindowRectInCard();
-        const winW = win.w;
-        const winH = win.h;
-        const img0 = action.startImg;
-
-        const dx = e.clientX - action.startPointerX;
-        const dy = e.clientY - action.startPointerY;
-
-        let factor = 1 + (dy * -0.003);
-        factor = Math.max(0.2, Math.min(5, factor));
-
-        let w = img0.w * factor;
-        let h = img0.h * factor;
-
-        const minScale = winH / img0.h;
-        if (factor < minScale) {
-          w = img0.w * minScale;
-          h = img0.h * minScale;
-        }
-
-        const cx = action.centerX - rect.left;
-        const cy = action.centerY - rect.top;
-
-        const x0 = cx - (w / img0.w) * (action.centerX - (rect.left + img0.x));
-        const y0 = cy - (h / img0.h) * (action.centerY - (rect.top + img0.y));
-
-        const img1 = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-        oknoScaleState.img = img1;
-        oknoScaleImg.style.width = `${img1.w}px`;
-        oknoScaleImg.style.height = `${img1.h}px`;
-        oknoScaleImg.style.left = `${img1.x}px`;
-        oknoScaleImg.style.top = `${img1.y}px`;
-        return;
-      }
-    });
-
-    const endImgMove = (e) => {
-      if (!oknoScaleState.action || (oknoScaleState.action.type !== 'img-move' && oknoScaleState.action.type !== 'img-scale')) return;
-      oknoScaleState.action = null;
-      try { oknoScaleImgViewport.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-    };
-
-    oknoScaleImgViewport.addEventListener('pointerup', endImgMove);
-    oknoScaleImgViewport.addEventListener('pointercancel', endImgMove);
-  }
-
-  if (oknoScaleApplyBtn) {
-    oknoScaleApplyBtn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!oknoScaleState.open || !oknoScaleState.storedName) return;
-      if (!oknoScaleCard) return;
-
-      const win = getOknoScaleWindowRectInCard();
-      const img = oknoScaleState.img;
-      if (!img || !oknoScaleState.natW || !oknoScaleState.natH || !win.w || !win.h) return;
-
-      const scale = img.w / oknoScaleState.natW;
-      if (!scale || !isFinite(scale)) return;
-
-      const cropX = (win.x - img.x) / scale;
-      const cropY = (win.y - img.y) / scale;
-      const cropW = win.w / scale;
-      const cropH = win.h / scale;
-
-      const req = {
-        storedName: oknoScaleState.storedName,
-        x: cropX,
-        y: cropY,
-        w: cropW,
-        h: cropH
-      };
-
-      try {
-        setBusy(true);
-        if (oknoScaleHint) oknoScaleHint.textContent = t('generatingOknoScale');
-
-        const res = await fetch(toAbsoluteUrl('oknoscale'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(req)
-        });
-
-        const text = await res.text();
-        let data;
-        try { data = JSON.parse(text); } catch { data = text; }
-
-        if (!res.ok) {
-          if (oknoScaleHint) oknoScaleHint.textContent = t('oknoScaleError');
-          showResult(data);
-          return;
-        }
-
-        showResult(data);
-        await loadComposites();
-        if (oknoScaleHint) oknoScaleHint.textContent = t('oknoScaleCreated');
-        closeOknoScaleModal();
-      } catch (err) {
-        if (oknoScaleHint) oknoScaleHint.textContent = t('oknoScaleError');
-        showResult(String(err));
-      } finally {
-        setBusy(false);
-      }
-    });
-  }
+  oknoScaleApplyBtn?.addEventListener('click', () => {
+    if (!oknoScaleState.natW) return;
+    const req = oknoSelection(oknoScaleState, getOknoScaleWindowRectInCard());
+    saveComposition(oknoScaleState, oknoScaleApplyBtn, oknoScaleHint, 'oknoscale', req,
+      'Генерирую OknoScale...', 'oknoScaleCreated', 'oknoScaleError', closeOknoScaleModal);
+  });
 
   window.addEventListener('resize', () => {
-    if (!oknoScaleState.open) return;
-    layoutOknoScaleWindowInitial();
-    layoutOknoScaleImageCover();
+    reflowOkno(oknoScaleState, oknoScaleImg, getOknoScaleWindowRectInCard, () => {
+      const aspect = oknoScaleState.window.w / oknoScaleState.window.h;
+      layoutOknoScaleWindowInitial();
+      oknoScaleState.window.w = oknoScaleState.window.h * aspect;
+      updateOknoScaleWindowLayout();
+    });
   });
-}
-
-function getPointerPosInOknoFixStage(e) {
-  if (!oknoFixStage) return { x: 0, y: 0 };
-  const r = oknoFixStage.getBoundingClientRect();
-  return {
-    x: e.clientX - r.left,
-    y: e.clientY - r.top
-  };
 }
 
 const OKNOFIX_ASPECT = 16 / 9; // окно 1920x1080
@@ -486,33 +267,6 @@ function getOknoFixWindowRectInCard() {
     w: OKNOFIX_WINDOW_PX.w * k,
     h: OKNOFIX_WINDOW_PX.h * k
   };
-}
-
-function clampImageToWindow(img, win) {
-  if (!win || !img) return img;
-
-  const minX = win.x + win.w - img.w;
-  const maxX = win.x;
-  const minY = win.y + win.h - img.h;
-  const maxY = win.y;
-
-  let x = img.x;
-  let y = img.y;
-
-  if (minX <= maxX) {
-    x = Math.min(maxX, Math.max(minX, x));
-  } else {
-    // Если картинка меньше окна (теоретически) — ставим по центру.
-    x = (minX + maxX) / 2;
-  }
-
-  if (minY <= maxY) {
-    y = Math.min(maxY, Math.max(minY, y));
-  } else {
-    y = (minY + maxY) / 2;
-  }
-
-  return { ...img, x, y };
 }
 
 function layoutOknoFixWindowInitial() {
@@ -559,12 +313,13 @@ function openOknoFixModal(mode) {
 
   if (!lastUpload || !lastUpload.storedName || !lastUpload.originalRelativePath) {
     if (oknoFixHint) {
-      oknoFixHint.textContent = t('selectFilesRowFirst');
+      oknoFixHint.textContent = t('Выберите строку в таблице файлов, затем откройте OknoFix.');
     }
     return;
   }
 
   oknoFixState.open = true;
+  oknoFixState.natW = oknoFixState.natH = 0;
   oknoFixState.mode = mode === 'fix' ? 'fix' : 'experimental';
   oknoFixState.storedName = lastUpload.storedName;
   // Для OknoFix в рабочем поле тоже всегда показываем исходник upload-original/<storedName>.
@@ -575,7 +330,7 @@ function openOknoFixModal(mode) {
   if (oknoFixApplyBtn) oknoFixApplyBtn.disabled = true;
 
   if (oknoFixHint) {
-    oknoFixHint.textContent = t('moveScaleUnderWindow');
+    oknoFixHint.textContent = t('Двигайте и масштабируйте картинку под окном.');
   }
 
   layoutOknoFixWindowInitial();
@@ -583,46 +338,26 @@ function openOknoFixModal(mode) {
   oknoFixImg.onload = () => {
     oknoFixState.natW = oknoFixImg.naturalWidth || 0;
     oknoFixState.natH = oknoFixImg.naturalHeight || 0;
-    layoutOknoFixImageCover();
+    fitOknoImage(oknoFixState, oknoFixImg, getOknoFixWindowRectInCard());
     if (oknoFixApplyBtn) oknoFixApplyBtn.disabled = false;
   };
 
+  oknoFixImg.onerror = () => {
+    if (oknoFixHint) oknoFixHint.textContent = t('loadError');
+  };
   oknoFixImg.src = oknoFixState.url;
   oknoFixImg.alt = lastUpload.originalName || lastUpload.storedName || '';
-}
-
-function layoutOknoFixImageCover() {
-  if (!oknoFixCard || !oknoFixImg || !oknoFixState.natW || !oknoFixState.natH) return;
-  const win = getOknoFixWindowRectInCard();
-  const winW = win.w;
-  const winH = win.h;
-  if (!winW || !winH) return;
-
-  // Вставляем пропорционально по высоте: высота окна = высота картинки.
-  const scale = winH / oknoFixState.natH;
-  const w = oknoFixState.natW * scale;
-  const h = winH; // === oknoFixState.natH * scale
-
-  const centerX = win.x + winW / 2;
-  const centerY = win.y + winH / 2;
-  const x0 = centerX - w / 2;
-  const y0 = centerY - h / 2;
-
-  const clamped = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-  oknoFixState.img = clamped;
-
-  oknoFixImg.style.width = `${clamped.w}px`;
-  oknoFixImg.style.height = `${clamped.h}px`;
-  oknoFixImg.style.left = `${clamped.x}px`;
-  oknoFixImg.style.top = `${clamped.y}px`;
 }
 
 function closeOknoFixModal() {
   if (!oknoFixModal) return;
   oknoFixModal.hidden = true;
   oknoFixState.open = false;
+  oknoFixState.busy?.abort();
+  oknoFixState.busy = null;
   oknoFixState.action = null;
   if (oknoFixImg) {
+    oknoFixImg.onload = oknoFixImg.onerror = null;
     oknoFixImg.removeAttribute('src');
     oknoFixImg.alt = '';
   }
@@ -640,51 +375,15 @@ function wireOknoFixUI() {
     });
   }
 
-  const oknoFixZoomByFactor = (factor) => {
-    if (!oknoFixState.open || !oknoFixCard || !oknoFixImg || !oknoFixState.img) return;
-    const rect = oknoFixCard.getBoundingClientRect();
-    const win = getOknoFixWindowRectInCard();
-    const winW = win.w;
-    const winH = win.h;
-    if (!winW || !winH) return;
+  wireOknoImage(oknoFixState, oknoFixCard, oknoFixImgViewport, oknoFixImg,
+    getOknoFixWindowRectInCard, oknoFixZoomInBtn, oknoFixZoomOutBtn);
 
-    const img0 = oknoFixState.img;
-    let f = factor;
-    // ограничиваем общий множитель, чтобы не улетать слишком далеко
-    f = Math.max(0.2, Math.min(5, f));
-
-    let w = img0.w * f;
-    let h = img0.h * f;
-
-    // минимальный масштаб: высота картинки не меньше высоты окна
-    const minScale = winH / img0.h;
-    if (f < minScale) {
-      w = img0.w * minScale;
-      h = img0.h * minScale;
-    }
-
-    const centerX = rect.left + win.x + winW / 2;
-    const centerY = rect.top + win.y + winH / 2;
-    const cx = centerX - rect.left;
-    const cy = centerY - rect.top;
-
-    const x0 = cx - (w / img0.w) * (centerX - (rect.left + img0.x));
-    const y0 = cy - (h / img0.h) * (centerY - (rect.top + img0.y));
-
-    const img1 = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-    oknoFixState.img = img1;
-    oknoFixImg.style.width = `${img1.w}px`;
-    oknoFixImg.style.height = `${img1.h}px`;
-    oknoFixImg.style.left = `${img1.x}px`;
-    oknoFixImg.style.top = `${img1.y}px`;
-  };
-
-  // Ctrl+0 — сброс масштаба фона до "по высоте окна"
+  // Ctrl+0 — вписать изображение заново
   document.addEventListener('keydown', (e) => {
     if (!oknoFixState.open) return;
     if ((e.key === '0' || e.code === 'Digit0') && e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
-      layoutOknoFixImageCover();
+      fitOknoImage(oknoFixState, oknoFixImg, getOknoFixWindowRectInCard());
     }
   });
 
@@ -699,22 +398,6 @@ function wireOknoFixUI() {
   if (oknoFixCloseBtn) oknoFixCloseBtn.addEventListener('click', close);
   if (oknoFixCancelBtn) oknoFixCancelBtn.addEventListener('click', close);
 
-  if (oknoFixZoomInBtn) {
-    oknoFixZoomInBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      oknoFixZoomByFactor(1.12);
-    });
-  }
-
-  if (oknoFixZoomOutBtn) {
-    oknoFixZoomOutBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      oknoFixZoomByFactor(0.9);
-    });
-  }
-
   oknoFixModal.addEventListener('click', (e) => {
     const t = e.target;
     if (t && t.dataset && t.dataset.close) {
@@ -722,202 +405,15 @@ function wireOknoFixUI() {
     }
   });
 
-  // Ручки изменения ширины окна больше не используются, окно фиксировано.
-
-  // Перемещение/масштабирование изображения под окном (панорамирование + zoom)
-  if (oknoFixImgViewport) {
-    oknoFixImgViewport.addEventListener('wheel', (e) => {
-      if (!oknoFixState.open) return;
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.93;
-      oknoFixZoomByFactor(factor);
-    });
-
-    oknoFixImgViewport.addEventListener('pointerdown', (e) => {
-      if (!oknoFixState.open) return;
-      // не перехватываем, если клик по ручке окна
-      if (e.target === oknoFixHandleLeft || e.target === oknoFixHandleRight) return;
-      if (!oknoFixCard) return;
-
-      const rect = oknoFixCard.getBoundingClientRect();
-      const win = getOknoFixWindowRectInCard();
-      const winW = win.w;
-      const winH = win.h;
-      const cx = rect.left + win.x + winW / 2;
-      const cy = rect.top + win.y + winH / 2;
-
-      // проверяем, попали ли в край картинки (для зума)
-      const img = oknoFixState.img;
-      const localX = e.clientX - (rect.left + img.x);
-      const localY = e.clientY - (rect.top + img.y);
-      const edgeInfo = detectEdgeHandle(localX, localY, img.w, img.h, 12);
-
-      if (edgeInfo.handle) {
-        oknoFixState.action = {
-          type: 'img-scale',
-          handle: edgeInfo.handle,
-          startPointerX: e.clientX,
-          startPointerY: e.clientY,
-          startImg: { ...img },
-          centerX: cx,
-          centerY: cy
-        };
-      } else {
-        oknoFixState.action = {
-          type: 'img-move',
-          startPointerX: e.clientX,
-          startPointerY: e.clientY,
-          startX: img.x,
-          startY: img.y
-        };
-      }
-
-      try { oknoFixImgViewport.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      e.preventDefault();
-    });
-
-    oknoFixImgViewport.addEventListener('pointermove', (e) => {
-    if (!oknoFixState.open || !oknoFixState.action) return;
-
-      const action = oknoFixState.action;
-
-      if (action.type === 'img-move') {
-        const dx = e.clientX - action.startPointerX;
-        const dy = e.clientY - action.startPointerY;
-
-        const win = getOknoFixWindowRectInCard();
-        const img0 = oknoFixState.img;
-        const tentative = {
-          x: action.startX + dx,
-          y: action.startY + dy,
-          w: img0.w,
-          h: img0.h
-        };
-
-        const img1 = clampImageToWindow(tentative, win);
-        oknoFixState.img = img1;
-        oknoFixImg.style.left = `${img1.x}px`;
-        oknoFixImg.style.top = `${img1.y}px`;
-        return;
-      }
-
-      if (action.type === 'img-scale') {
-        if (!oknoFixCard) return;
-        const rect = oknoFixCard.getBoundingClientRect();
-        const win = getOknoFixWindowRectInCard();
-        const winW = win.w;
-        const winH = win.h;
-        const img0 = action.startImg;
-
-        const dx = e.clientX - action.startPointerX;
-        const dy = e.clientY - action.startPointerY;
-
-        // масштаб относительно центра окна; вертикальное движение даёт более "контролируемый" zoom
-        let factor = 1 + (dy * -0.003); // вверх = увеличить, вниз = уменьшить
-        factor = Math.max(0.2, Math.min(5, factor));
-
-        let w = img0.w * factor;
-        let h = img0.h * factor;
-
-        // минимальный масштаб: высота картинки не меньше высоты окна
-        const minScale = winH / img0.h;
-        if (factor < minScale) {
-          w = img0.w * minScale;
-          h = img0.h * minScale;
-        }
-
-        const cx = action.centerX - rect.left;
-        const cy = action.centerY - rect.top;
-
-        const x0 = cx - (w / img0.w) * (action.centerX - (rect.left + img0.x));
-        const y0 = cy - (h / img0.h) * (action.centerY - (rect.top + img0.y));
-
-        const img1 = clampImageToWindow({ x: x0, y: y0, w, h }, win);
-        oknoFixState.img = img1;
-        oknoFixImg.style.width = `${img1.w}px`;
-        oknoFixImg.style.height = `${img1.h}px`;
-        oknoFixImg.style.left = `${img1.x}px`;
-        oknoFixImg.style.top = `${img1.y}px`;
-        return;
-      }
-    });
-
-    const endImgMove = (e) => {
-      if (!oknoFixState.action || (oknoFixState.action.type !== 'img-move' && oknoFixState.action.type !== 'img-scale')) return;
-      oknoFixState.action = null;
-      try { oknoFixImgViewport.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-    };
-
-    oknoFixImgViewport.addEventListener('pointerup', endImgMove);
-    oknoFixImgViewport.addEventListener('pointercancel', endImgMove);
-  }
-
-  if (oknoFixApplyBtn) {
-    oknoFixApplyBtn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!oknoFixState.open || !oknoFixState.storedName) return;
-      if (!oknoFixCard) return;
-
-      const win = getOknoFixWindowRectInCard();
-      const img = oknoFixState.img;
-      if (!img || !oknoFixState.natW || !oknoFixState.natH || !win.w || !win.h) return;
-
-      // Переводим текущее положение/масштаб картинки в координаты ОРИГИНАЛА
-      // для прямоугольника, который соответствует окну шаблона.
-      const scale = img.w / oknoFixState.natW;
-      if (!scale || !isFinite(scale)) return;
-
-      const cropX = (win.x - img.x) / scale;
-      const cropY = (win.y - img.y) / scale;
-      const cropW = win.w / scale;
-      const cropH = win.h / scale;
-
-      const req = {
-        storedName: oknoFixState.storedName,
-        x: cropX,
-        y: cropY,
-        w: cropW,
-        h: cropH
-      };
-
-      try {
-        setBusy(true);
-        if (oknoFixHint) oknoFixHint.textContent = t('generatingOknoFix');
-
-        const res = await fetch(toAbsoluteUrl('oknofix'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(req)
-        });
-
-        const text = await res.text();
-        let data;
-        try { data = JSON.parse(text); } catch { data = text; }
-
-        if (!res.ok) {
-          if (oknoFixHint) oknoFixHint.textContent = t('oknoFixError');
-          showResult(data);
-          return;
-        }
-
-        showResult(data);
-        await loadComposites();
-        if (oknoFixHint) oknoFixHint.textContent = t('oknoFixCreated');
-        closeOknoFixModal();
-      } catch (err) {
-        if (oknoFixHint) oknoFixHint.textContent = t('oknoFixError');
-        showResult(String(err));
-      } finally {
-        setBusy(false);
-      }
-    });
-  }
+  oknoFixApplyBtn?.addEventListener('click', () => {
+    if (!oknoFixState.natW) return;
+    const req = oknoSelection(oknoFixState, getOknoFixWindowRectInCard());
+    saveComposition(oknoFixState, oknoFixApplyBtn, oknoFixHint, 'oknofix', req,
+      'Генерирую OknoFix...', 'oknoFixCreated', 'oknoFixError', closeOknoFixModal);
+  });
 
   window.addEventListener('resize', () => {
-    if (!oknoFixState.open) return;
-    layoutOknoFixWindowInitial();
-    layoutOknoFixImageCover();
+    reflowOkno(oknoFixState, oknoFixImg, getOknoFixWindowRectInCard, layoutOknoFixWindowInitial);
   });
 }
 

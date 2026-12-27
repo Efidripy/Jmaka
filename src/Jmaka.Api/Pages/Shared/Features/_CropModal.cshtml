@@ -13,8 +13,8 @@
       </div>
       <div class="modal-body">
         <div id="cropStage" class="crop-stage">
-          <img id="cropImg" class="crop-img" alt="" />
-          <div id="cropRect" class="crop-rect">
+          <img id="cropImg" class="crop-img" draggable="false" alt="" />
+          <div id="cropRect" class="crop-rect" hidden>
             <div class="crop-handle tl" data-h="tl"></div>
             <div class="crop-handle tr" data-h="tr"></div>
             <div class="crop-handle bl" data-h="bl"></div>
@@ -24,11 +24,24 @@
       </div>
       <div class="modal-footer">
         <div class="modal-hint">
-          <span data-i18n="Drag the frame and its corners. Choose ratio:">Drag the frame and its corners. Choose ratio:</span>
-          <div class="aspect-buttons" aria-label="Crop ratio" data-i18n-aria-label="Crop ratio">
-            <button class="btn aspect-btn" type="button" data-aw="1" data-ah="1">1:1</button>
-            <button class="btn aspect-btn" type="button" data-aw="2" data-ah="3">2:3</button>
-            <button class="btn aspect-btn is-active" type="button" data-aw="16" data-ah="9">16:9</button>
+          <span id="cropHint">Перемещайте рамку и тяните за углы. Колесо меняет масштаб.</span>
+          <div class="crop-controls">
+            <div class="crop-rotate" role="group" aria-label="Поворот">
+              <button id="cropRotateLeft" class="btn" type="button" aria-label="Повернуть на 90° против часовой стрелки" title="Повернуть на 90° против часовой стрелки">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.5 10A9 9 0 1 1 5 18"/></svg>
+              </button>
+              <button id="cropRotateRight" class="btn" type="button" aria-label="Повернуть на 90° по часовой стрелке" title="Повернуть на 90° по часовой стрелке">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6m5.5 0A9 9 0 1 0 19 18"/></svg>
+              </button>
+            </div>
+            <div class="aspect-buttons" role="group" aria-label="Crop ratio">
+              <button class="btn aspect-btn" type="button" data-aw="1" data-ah="1">1:1</button>
+              <button class="btn aspect-btn" type="button" data-aw="2" data-ah="3">2:3</button>
+              <button class="btn aspect-btn" type="button" data-aw="3" data-ah="2">3:2</button>
+              <button class="btn aspect-btn is-active" type="button" data-aw="16" data-ah="9">16:9</button>
+              <button class="btn aspect-btn" type="button" data-aw="9" data-ah="16">9:16</button>
+              <button id="cropFull" class="btn" type="button">Целиком</button>
+            </div>
           </div>
         </div>
         <div class="modal-actions">

@@ -53,10 +53,19 @@ public sealed class AtomicJsonFileStore<T> where T : notnull
                 return;
             }
 
+            var directory = GetDirectoryPath();
+            Directory.CreateDirectory(directory);
+            // A restart after quarantine must not replace the last valid backup with an empty store.
+            if (File.Exists(_backupPath) || Directory.EnumerateFiles(directory, $"{Path.GetFileName(_filePath)}.corrupt-*").Any())
+            {
+                throw new FileNotFoundException(
+                    $"JSON store '{_filePath}' is missing but recovery files exist. Restore a verified copy before restarting.",
+                    _filePath);
+            }
+
             var initialValue = _defaultFactory()
                 ?? throw new InvalidOperationException($"The default factory for '{_filePath}' returned null.");
 
-            Directory.CreateDirectory(GetDirectoryPath());
             await WriteAtomicUnderLockAsync(initialValue, destinationExists: false, cancellationToken);
             _logger.LogInformation("Initialized JSON store at {StorePath}", _filePath);
         }
@@ -98,30 +107,54 @@ public sealed class AtomicJsonFileStore<T> where T : notnull
         }
     }
 
-    public async Task<T> UpdateAsync(Func<T, T> update, CancellationToken cancellationToken = default)
+    public Task<T> UpdateAsync(Func<T, T> update, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(update);
 
-        return await UpdateAsync(
-            (current, _) => ValueTask.FromResult(update(current)),
+        return UpdateCoreAsync(
+            (current, _) => ValueTask.FromResult((update(current), true)),
             cancellationToken);
     }
 
-    public async Task<T> UpdateAsync(
+    public Task<T> UpdateAsync(
         Func<T, CancellationToken, ValueTask<T>> update,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(update);
 
+        return UpdateCoreAsync(
+            async (current, ct) => (await update(current, ct), true),
+            cancellationToken);
+    }
+
+    /// <summary>Mutate the document in place. Return false to skip the write and preserve the backup.</summary>
+    public Task<T> UpdateIfChangedAsync(Func<T, bool> mutate, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+
+        return UpdateCoreAsync(
+            (current, _) => ValueTask.FromResult((current, mutate(current))),
+            cancellationToken);
+    }
+
+    private async Task<T> UpdateCoreAsync(
+        Func<T, CancellationToken, ValueTask<(T Value, bool Changed)>> update,
+        CancellationToken cancellationToken)
+    {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             EnsureInitialized();
             var current = await ReadUnderLockAsync(cancellationToken);
-            var updated = await update(current, cancellationToken)
-                ?? throw new InvalidOperationException($"The update callback for '{_filePath}' returned null.");
+            var (updated, changed) = await update(current, cancellationToken);
+            if (updated is null)
+            {
+                throw new InvalidOperationException($"The update callback for '{_filePath}' returned null.");
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (!changed) return current;
+
             await WriteAtomicUnderLockAsync(updated, destinationExists: true, cancellationToken);
             _logger.LogInformation("Updated JSON document at {StorePath}; backup is {BackupPath}", _filePath, _backupPath);
             return updated;

@@ -24,8 +24,7 @@ Application will start at `http://localhost:5189/`
 - Upload succeeds
 - Output is JPEG
 - Logs show: `hasIcc=true` or `hasIcc=false`
-- If hasIcc=true and sRGB: log shows "Input already has sRGB profile"
-- No warning about non-sRGB profile
+- The input ICC profile is not classified in the logs.
 
 **Verification**:
 ```bash
@@ -50,7 +49,7 @@ journalctl -u jmaka-<name> | grep "NormalizeToSrgb"
 **Expected Result**:
 - Upload succeeds
 - Output is JPEG with sRGB ICC
-- **WARNING** in logs: "Input has non-sRGB ICC profile ... ImageSharp cannot perform ICC color conversion"
+- Logs show `hasIcc=true`. Verify the input profile independently.
 - Colors may appear shifted (this is expected limitation)
 
 ### Test 4: Image Edit Pipeline
@@ -80,6 +79,10 @@ journalctl -u jmaka-<name> | grep "NormalizeToSrgb"
 - Output is JPEG with sRGB ICC
 - All input images processed through NormalizeToSrgb
 
+### Test 7. AVIF and HEIC import
+
+Use the [synthetic fixtures](../tests/Jmaka.Api.Tests/Fixtures/README.md). Open each `rotated` image and the EXIF-only HEIC in Crop. The upper left should be blue and the dimensions should be 64×96. For the `alpha` files, the upper left should be white in the photo and transparent in the video overlay. The `multi` files should be rejected without adding any items to the history.
+
 ## Verification Methods
 
 ### 1. Check ICC Profile with exiftool
@@ -91,14 +94,13 @@ sudo apt-get install libimage-exiftool-perl
 
 Check profile:
 ```bash
-exiftool -IccProfile output.jpg
-exiftool -ColorSpace output.jpg
+exiftool -ProfileDescription -ICC_Profile:ColorSpaceData -EXIF:Orientation output.jpg
 ```
 
 Expected output:
 ```
-ICC Profile: sRGB IEC61966-2.1
-Color Space: sRGB
+Profile Description             : sRGB built-in
+Color Space Data                : RGB
 ```
 
 ### 2. Check with ImageMagick identify
@@ -111,7 +113,7 @@ Expected:
 ```
 Colorspace: sRGB
 Profiles:
-  Profile-icc: 560 bytes
+  Profile-icc: 588 bytes
 ```
 
 ### 3. Visual Inspection
@@ -156,7 +158,7 @@ Profiles:
 
 **Expected** if:
 - Input has wide-gamut profile (AdobeRGB, ProPhoto)
-- Warning logged about non-sRGB profile
+- The log shows `hasIcc=true` and an independent inspection confirms wide gamut.
 
 **Not Expected** if:
 - Input is standard sRGB
@@ -194,7 +196,7 @@ All tests pass if:
 1. ✅ All outputs are JPEG format
 2. ✅ All outputs have embedded ICC profile
 3. ✅ sRGB inputs process without warnings
-4. ✅ Non-sRGB inputs log warnings
+4. ✅ Inputs with profiles produce `hasIcc=true` without needing ICC table diagnostics
 5. ✅ Alpha channels flatten to white
 6. ✅ No crashes or errors
 7. ✅ Logs show NormalizeToSrgb called in all paths

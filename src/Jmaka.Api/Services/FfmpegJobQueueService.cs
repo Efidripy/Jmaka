@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Text;
 using System.Text.Json;
+using Jmaka.Api.Storage;
 using Microsoft.Extensions.Options;
 
 namespace Jmaka.Api.Services;
@@ -43,6 +45,7 @@ internal sealed class FfmpegJob
     public EncodingMode ResolvedMode { get; set; }
     public string? RamDecision { get; set; }
     public double? DurationSeconds { get; set; }
+    public VideoExportPlan? Plan { get; set; }
     public string InputPath { get; set; } = string.Empty;
     public List<string> InputPaths { get; set; } = new();
     public string OutputPath { get; set; } = string.Empty;
@@ -58,9 +61,11 @@ internal record EnqueueResult(bool Accepted, bool QueueFull, FfmpegJob? Job);
 
 internal interface IFfmpegJobQueue
 {
+    VideoExportPlan Plan(VideoProcessRequest request, IReadOnlyList<(double DurationSeconds, int AudioTrackCount)> sources);
     EnqueueResult Enqueue(VideoProcessRequest request, IReadOnlyList<string> inputPaths, string outputPath, string correlationId);
     FfmpegJob? Get(Guid jobId);
     bool Cancel(Guid jobId);
+    bool IsPathInUse(string path);
 }
 
 internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
@@ -69,18 +74,17 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
     private static readonly Regex FfmpegOutTimeMsRegex = new(@"out_time_ms=(\d+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private readonly ILogger<FfmpegJobQueueService> _logger;
     private readonly FfmpegQueueOptions _opts;
-    private readonly string _jobsPath;
+    private readonly AtomicJsonFileStore<List<FfmpegJob>> _jobStore;
     private readonly ConcurrentDictionary<Guid, FfmpegJob> _jobs = new();
     private readonly ConcurrentQueue<Guid> _queue = new();
-    private readonly ConcurrentDictionary<Guid, Process> _runningProcesses = new();
+    private readonly Dictionary<Guid, CancellationTokenSource> _running = new();
     private readonly SemaphoreSlim _signal = new(0);
     private readonly SemaphoreSlim _concurrency;
-    private readonly object _persistLock = new();
     private readonly object _admissionLock = new();
     private readonly ConcurrentDictionary<Guid, Task> _workerTasks = new();
     private readonly string _videoOverlayDir;
 
-    public FfmpegJobQueueService(ILogger<FfmpegJobQueueService> logger, IOptions<FfmpegQueueOptions> opts, IWebHostEnvironment env)
+    public FfmpegJobQueueService(ILogger<FfmpegJobQueueService> logger, IOptions<FfmpegQueueOptions> opts, IWebHostEnvironment env, ILoggerFactory loggerFactory)
     {
         _logger = logger;
         _opts = opts.Value;
@@ -93,14 +97,18 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
         Directory.CreateDirectory(videoOut);
         Directory.CreateDirectory(dataDir);
         Directory.CreateDirectory(_videoOverlayDir);
-        _jobsPath = Path.Combine(dataDir, "ffmpeg-jobs.json");
+        var jobsPath = Path.Combine(dataDir, "ffmpeg-jobs.json");
         var legacyJobsPath = Path.Combine(videoOut, "jobs.json");
-        if (!File.Exists(_jobsPath) && File.Exists(legacyJobsPath))
+        if (!File.Exists(jobsPath) && File.Exists(legacyJobsPath))
         {
-            File.Move(legacyJobsPath, _jobsPath);
+            File.Move(legacyJobsPath, jobsPath);
         }
-        LoadJobs();
+        _jobStore = new AtomicJsonFileStore<List<FfmpegJob>>(jobsPath, static () => [],
+            loggerFactory.CreateLogger<AtomicJsonFileStore<List<FfmpegJob>>>(), new JsonSerializerOptions { WriteIndented = true });
     }
+
+    public VideoExportPlan Plan(VideoProcessRequest request, IReadOnlyList<(double DurationSeconds, int AudioTrackCount)> sources) =>
+        VideoExportPlan.Create(request, sources, ParseMode(request.EncodingMode) ?? _opts.DefaultEncodingMode, _opts, ReadAvailableRamMb());
 
     public EnqueueResult Enqueue(VideoProcessRequest request, IReadOnlyList<string> inputPaths, string outputPath, string correlationId)
     {
@@ -146,9 +154,14 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
             };
 
             _jobs[job.JobId] = job;
+            try { PersistJobs(); }
+            catch
+            {
+                _jobs.TryRemove(job.JobId, out _);
+                throw;
+            }
             _queue.Enqueue(job.JobId);
             _signal.Release();
-            PersistJobs();
             _logger.LogInformation("Queue enqueue: jobId={id}, len={len}, mode={requestedMode}", job.JobId, _queue.Count, job.RequestedMode);
             return new EnqueueResult(true, false, job);
         }
@@ -156,73 +169,86 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
 
     public FfmpegJob? Get(Guid jobId) => _jobs.TryGetValue(jobId, out var job) ? job : null;
 
+    public bool IsPathInUse(string path)
+    {
+        foreach (var job in _jobs.Values.Where(x => x.Status is FfmpegJobStatus.QUEUED or FfmpegJobStatus.RUNNING))
+        {
+            if (MediaTools.SamePath(job.InputPath, path) || job.InputPaths.Any(input => MediaTools.SamePath(input, path)) ||
+                MediaTools.SamePath(job.OutputPath, path) || MediaTools.SamePath(job.OutputPath + ".part", path)) return true;
+            if (job.Request?.OverlayTemplateRelativePath is { Length: > 0 } overlay &&
+                MediaTools.SamePath(Path.Combine(_videoOverlayDir, Path.GetFileName(overlay)), path)) return true;
+            var directory = Path.GetDirectoryName(job.OutputPath);
+            if (!MediaTools.SamePath(directory, Path.GetDirectoryName(path) ?? ".")) continue;
+            var name = Path.GetFileName(path);
+            if (name == $"tmp-{job.JobId:N}" || name.StartsWith($"pass-{job.JobId:N}-", StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
     public bool Cancel(Guid jobId)
     {
-        if (!_jobs.TryGetValue(jobId, out var job)) return false;
-        if (job.Status == FfmpegJobStatus.QUEUED)
+        lock (_admissionLock)
         {
+            if (!_jobs.TryGetValue(jobId, out var job) || job.Status is not (FfmpegJobStatus.QUEUED or FfmpegJobStatus.RUNNING)) return false;
             job.Status = FfmpegJobStatus.CANCELED;
-            job.Error = "queue_overflow_or_user_cancel";
+            job.Error = "canceled_by_user";
+            if (_running.TryGetValue(jobId, out var cts)) cts.Cancel();
             PersistJobs();
             return true;
         }
-
-        if (job.Status == FfmpegJobStatus.RUNNING && _runningProcesses.TryGetValue(jobId, out var process))
-        {
-            try { process.Kill(true); } catch { }
-            job.Status = FfmpegJobStatus.CANCELED;
-            job.Error = "killed_by_user";
-            PersistJobs();
-            return true;
-        }
-
-        return false;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            if (!_queue.TryDequeue(out var jobId))
-            {
-                await _signal.WaitAsync(stoppingToken);
-                continue;
-            }
-
+            await _signal.WaitAsync(stoppingToken);
+            if (!_queue.TryDequeue(out var jobId)) continue;
             if (!_jobs.TryGetValue(jobId, out var job) || job.Status != FfmpegJobStatus.QUEUED) continue;
-            if (job.TtlAtUtc <= DateTimeOffset.UtcNow)
-            {
-                job.Status = FfmpegJobStatus.EXPIRED;
-                PersistJobs();
-                continue;
-            }
-
             await _concurrency.WaitAsync(stoppingToken);
+            CancellationTokenSource linked;
+            lock (_admissionLock)
+            {
+                if (job.Status != FfmpegJobStatus.QUEUED || job.TtlAtUtc <= DateTimeOffset.UtcNow)
+                {
+                    _concurrency.Release();
+                    ExpireQueuedJobs();
+                    continue;
+                }
+                linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                _running[jobId] = linked;
+                job.Status = FfmpegJobStatus.RUNNING;
+                job.Progress = "0%";
+            }
             _logger.LogInformation("Semaphore: acquired, running={runningCount}, max={max}", _opts.MaxConcurrentFfmpegJobs - _concurrency.CurrentCount, _opts.MaxConcurrentFfmpegJobs);
             var worker = Task.Run(async () =>
             {
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    job.Status = FfmpegJobStatus.RUNNING;
-                    job.Progress = "0%";
                     PersistJobs();
                     _logger.LogInformation("Queue start: jobId={id}", job.JobId);
-                    await ExecuteJobAsync(job, stoppingToken);
-                    if (job.Status == FfmpegJobStatus.RUNNING) job.Status = FfmpegJobStatus.SUCCEEDED;
+                    await ExecuteJobAsync(job, linked.Token);
                 }
                 catch (Exception ex)
                 {
-                    if (job.Status == FfmpegJobStatus.RUNNING)
+                    lock (_admissionLock)
                     {
-                        job.Status = FfmpegJobStatus.FAILED;
-                        job.Error = ex.Message;
+                        if (job.Status == FfmpegJobStatus.RUNNING)
+                        {
+                            _logger.LogError(ex, "Video processing failed for {JobId}", jobId);
+                            job.Error = ex is VideoExportException ? ex.Message : "video_processing_failed";
+                            job.Status = FfmpegJobStatus.FAILED;
+                        }
                     }
                 }
                 finally
                 {
-                    PersistJobs();
+                    lock (_admissionLock) _running.Remove(jobId);
+                    linked.Dispose();
                     _concurrency.Release();
+                    try { PersistJobs(); }
+                    catch (IOException ex) { _logger.LogError(ex, "Failed to persist video job {JobId}", jobId); }
                     _logger.LogInformation("Semaphore: released, running={runningCount}, max={max}", _opts.MaxConcurrentFfmpegJobs - _concurrency.CurrentCount, _opts.MaxConcurrentFfmpegJobs);
                     _logger.LogInformation("Queue done: jobId={id}, status={status}, ms={elapsed}", job.JobId, job.Status, sw.ElapsedMilliseconds);
                 }
@@ -238,11 +264,6 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        foreach (var process in _runningProcesses.Values)
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-        }
-
         await base.StopAsync(cancellationToken);
         var workers = _workerTasks.Values.ToArray();
         if (workers.Length > 0)
@@ -251,613 +272,244 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
         }
     }
 
+    private sealed class VideoExportException(string code) : Exception(code);
+
     private async Task ExecuteJobAsync(FfmpegJob job, CancellationToken ct)
     {
-        var inputPaths = (job.InputPaths is { Count: > 0 } ? job.InputPaths : new List<string> { job.InputPath })
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        if (inputPaths.Count == 0) throw new InvalidOperationException("video not found");
-        foreach (var inputPath in inputPaths)
+        var inputs = job.InputPaths is { Count: > 0 } ? job.InputPaths : [job.InputPath];
+        var sources = new List<MediaTools.VideoTiming>(inputs.Count);
+        foreach (var path in inputs)
         {
-            if (!File.Exists(inputPath)) throw new InvalidOperationException("video not found");
-        }
-        if (!HasCommand("ffmpeg") || !HasCommand("ffprobe")) throw new InvalidOperationException("ffmpeg/ffprobe not found");
-
-        var sourceDurations = new List<double>(inputPaths.Count);
-        foreach (var inputPath in inputPaths)
-        {
-            var duration = await TryGetVideoDurationSecondsAsync(inputPath, ct);
-            if (duration <= 0) throw new InvalidOperationException("unable to detect duration");
-            sourceDurations.Add(duration);
+            if (!File.Exists(path)) throw new FileNotFoundException("video not found");
+            sources.Add(await MediaTools.ReadVideoTimingAsync(path, ct));
         }
 
-        var hasMultipleInputs = inputPaths.Count > 1;
-        var sourceDuration = sourceDurations.Sum();
-        job.DurationSeconds = sourceDuration;
-        var sourceClipByStoredName = (job.Request.SourceClips ?? Array.Empty<VideoProcessClip>())
-            .Where(x => x is not null && !string.IsNullOrWhiteSpace(x.StoredName))
-            .GroupBy(x => x.StoredName, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
-        var perInputTrimRanges = new List<(double Start, double End)>(inputPaths.Count);
-        var perInputSegmentRanges = new List<List<(double Start, double End)>>(inputPaths.Count);
-        for (var i = 0; i < inputPaths.Count; i++)
-        {
-            var duration = sourceDurations[i];
-            var storedName = Path.GetFileName(inputPaths[i]);
-            sourceClipByStoredName.TryGetValue(storedName, out var clipReq);
-            var start = Math.Clamp(clipReq?.TrimStartSec ?? 0d, 0d, duration);
-            var end = Math.Clamp(clipReq?.TrimEndSec ?? duration, 0d, duration);
-            if (end - start < 0.05)
-            {
-                start = 0;
-                end = duration;
-            }
-            perInputTrimRanges.Add((start, end));
+        var request = job.Request;
+        var plan = Plan(request, sources.Select(x => (x.Duration, x.AudioTracks.Count)).ToArray());
+        job.Plan = plan;
+        job.DurationSeconds = plan.DurationSeconds;
+        job.ResolvedMode = plan.Mode;
+        job.RamDecision = plan.LowMemory ? "low_ram_balanced_profile" :
+            job.RequestedMode == EncodingMode.VIDCOV ? "vidcov_requested" :
+            job.RequestedMode != plan.Mode ? "low_ram_for_2pass_720p" : "requested";
+        if (!plan.CanExport) throw new VideoExportException(plan.Error!);
 
-            var clipSegments = (clipReq?.Segments ?? Array.Empty<VideoProcessSegment>())
-                .Where(x => x is not null)
-                .Select(x =>
-                {
-                    var segStart = Math.Clamp(x.StartSec, 0d, duration);
-                    var segEnd = Math.Clamp(x.EndSec, 0d, duration);
-                    return (Start: segStart, End: segEnd);
-                })
-                .Where(x => x.End - x.Start >= 0.05)
-                .OrderBy(x => x.Start)
-                .ToList();
-            if (clipSegments.Count == 0)
-            {
-                clipSegments.Add((start, end));
-            }
-            perInputSegmentRanges.Add(clipSegments);
+        string? overlay = null;
+        if (!string.IsNullOrWhiteSpace(request.OverlayTemplateRelativePath))
+        {
+            overlay = Path.Combine(_videoOverlayDir, Path.GetFileName(request.OverlayTemplateRelativePath.Replace('\\', '/')));
+            if (!File.Exists(overlay)) throw new FileNotFoundException("overlay not found");
         }
 
-        var isVidcovMode = job.RequestedMode == EncodingMode.VIDCOV;
-        var availableRamMb = ReadAvailableRamMb();
-        var effectiveRamMb = Math.Max(0, availableRamMb - _opts.RamSafetyMarginMb);
-        var (mode, reason) = ResolveMode(job.RequestedMode, sourceDuration, availableRamMb);
-        job.ResolvedMode = mode;
-        job.RamDecision = reason;
-
-        var selectedSegments = hasMultipleInputs
-            ? new List<(double Start, double End)>()
-            : (job.Request.Segments ?? Array.Empty<VideoProcessSegment>())
-            .Where(x => x is not null)
-            .Select(x =>
-            {
-                var start = Math.Clamp(x.StartSec, 0, sourceDuration);
-                var end = Math.Clamp(x.EndSec, 0, sourceDuration);
-                return (Start: start, End: end);
-            })
-            .Where(x => x.End - x.Start >= 0.05)
-            .OrderBy(x => x.Start)
-            .ToList();
-        var multiInputConcatSegments = hasMultipleInputs
-            ? perInputSegmentRanges
-                .SelectMany((segments, inputIndex) => segments.Select(seg => (InputIndex: inputIndex, seg.Start, seg.End)))
-                .ToList()
-            : new List<(int InputIndex, double Start, double End)>();
-        var segmentCount = hasMultipleInputs ? Math.Max(1, multiInputConcatSegments.Count) : Math.Max(1, selectedSegments.Count);
-
-        var effectiveDuration = hasMultipleInputs
-            ? multiInputConcatSegments.Sum(x => Math.Max(0.05, x.End - x.Start))
-            : (selectedSegments.Count > 0
-                ? selectedSegments.Sum(x => Math.Max(0, x.End - x.Start))
-                : sourceDuration);
-        if (effectiveDuration > 0)
-        {
-            // Progress should reflect effective rendered timeline, not full source length.
-            job.DurationSeconds = effectiveDuration;
-        }
-
-        var cropXNorm = Math.Clamp(job.Request.CropX ?? 0d, 0d, 1d);
-        var cropYNorm = Math.Clamp(job.Request.CropY ?? 0d, 0d, 1d);
-        var cropWNorm = Math.Clamp(job.Request.CropW ?? 1d, 0.05d, 1d);
-        var cropHNorm = Math.Clamp(job.Request.CropH ?? 1d, 0.05d, 1d);
-        if (cropXNorm + cropWNorm > 1d) cropXNorm = Math.Max(0d, 1d - cropWNorm);
-        if (cropYNorm + cropHNorm > 1d) cropYNorm = Math.Max(0d, 1d - cropHNorm);
-
-        string? overlayAbsolutePath = null;
-        if (!string.IsNullOrWhiteSpace(job.Request.OverlayTemplateRelativePath))
-        {
-            var fileName = Path.GetFileName(job.Request.OverlayTemplateRelativePath.Replace('\\', '/'));
-            if (!string.IsNullOrWhiteSpace(fileName))
-            {
-                var candidate = Path.Combine(_videoOverlayDir, fileName);
-                if (File.Exists(candidate))
-                {
-                    overlayAbsolutePath = candidate;
-                }
-            }
-        }
-
-        var isHeavyTimelineJob = segmentCount >= 3 || hasMultipleInputs || !string.IsNullOrWhiteSpace(overlayAbsolutePath);
-        var forceLowRamForMultiSegment = mode == EncodingMode.BALANCED && segmentCount >= 3;
-        var lowRamBalancedProfile = mode == EncodingMode.BALANCED
-            && (forceLowRamForMultiSegment || effectiveRamMb <= 2200 || (effectiveRamMb <= 2800 && isHeavyTimelineJob));
-        // For short final outputs we can keep safer memory limits but noticeably improve visual quality.
-        var shortClipQualityBoost = lowRamBalancedProfile && effectiveDuration <= 90;
-        if (lowRamBalancedProfile)
-        {
-            job.RamDecision = string.IsNullOrWhiteSpace(job.RamDecision)
-                ? (forceLowRamForMultiSegment ? "forced_low_ram_multisegment" : "low_ram_balanced_profile")
-                : $"{job.RamDecision}|{(forceLowRamForMultiSegment ? "forced_low_ram_multisegment" : "low_ram_balanced_profile")}";
-            _logger.LogInformation(
-                "Low-RAM profile enabled: jobId={jobId}, effectiveRam={effectiveRam}MB, segments={segments}, overlay={overlay}",
-                job.JobId,
-                effectiveRamMb,
-                segmentCount,
-                !string.IsNullOrWhiteSpace(overlayAbsolutePath));
-        }
-
-        // x264 + yuv420p requires even frame dimensions.
-        // Ultra-safe profile historically used 720x405 (16:9), which causes encoder failure.
-        var viewportTarget = mode == EncodingMode.ULTRA_SAFE
-            ? (720, 404)
-            : (lowRamBalancedProfile ? (shortClipQualityBoost ? (854, 480) : (640, 360)) : (1280, 720));
-        var targetFps = lowRamBalancedProfile ? (shortClipQualityBoost ? 20 : 15) : 24;
-        var workerThreads = lowRamBalancedProfile || segmentCount >= 3 ? 1 : 2;
-
-        var processingInputPath = inputPaths[0];
-        var processingInputPaths = new List<string>(inputPaths);
-        string? tempWorkDir = null;
+        var directory = Path.GetDirectoryName(job.OutputPath) ?? ".";
+        var partPath = job.OutputPath + ".part";
+        var passlog = Path.Combine(directory, $"pass-{job.JobId:N}");
+        var twoPass = plan.Mode == EncodingMode.MAX_QUALITY;
+        string? temporary = null;
         try
         {
-            if (lowRamBalancedProfile && selectedSegments.Count > 1 && !hasMultipleInputs)
+            string? concatList = null;
+            // Keep the number of simultaneous decoders bounded without reducing the requested resolution or fps.
+            if (plan.Timeline.Count > (plan.LowMemory ? 1 : 2))
             {
-                tempWorkDir = Path.Combine(Path.GetDirectoryName(job.OutputPath) ?? ".", $"tmp-{job.JobId:N}");
-                Directory.CreateDirectory(tempWorkDir);
-                processingInputPath = await BuildConcatInputFromSegmentsAsync(job, inputPaths[0], selectedSegments, tempWorkDir, workerThreads, ct);
-                selectedSegments = new List<(double Start, double End)>();
-                var stitchedDuration = await TryGetVideoDurationSecondsAsync(processingInputPath, ct);
-                if (stitchedDuration > 0)
+                temporary = Path.Combine(directory, $"tmp-{job.JobId:N}");
+                Directory.CreateDirectory(temporary);
+                concatList = await RenderSegmentsAsync(job, plan, inputs, sources, temporary, ct);
+            }
+
+            var startPercent = concatList is null ? 0 : 50;
+            var passes = twoPass ? 2 : 1;
+            for (var pass = 1; pass <= passes; pass++)
+            {
+                var firstPass = twoPass && pass == 1;
+                var audio = plan.HasAudio && !firstPass;
+                var args = NewCommand();
+                var filters = new List<string>();
+                var videoLabel = "[v0]";
+                var audioLabel = "[a0]";
+                var overlayIndex = 1;
+                if (concatList is not null)
                 {
-                    effectiveDuration = stitchedDuration;
-                    job.DurationSeconds = stitchedDuration;
-                }
-                processingInputPaths = new List<string> { processingInputPath };
-                _logger.LogInformation(
-                    "Low-RAM preconcat enabled: jobId={jobId}, input={input}",
-                    job.JobId,
-                    processingInputPath);
-            }
-            else if (lowRamBalancedProfile && hasMultipleInputs && multiInputConcatSegments.Count > 1)
-            {
-                tempWorkDir = Path.Combine(Path.GetDirectoryName(job.OutputPath) ?? ".", $"tmp-{job.JobId:N}");
-                Directory.CreateDirectory(tempWorkDir);
-                processingInputPath = await BuildConcatInputFromMultiSourceSegmentsAsync(
-                    job,
-                    inputPaths,
-                    multiInputConcatSegments,
-                    tempWorkDir,
-                    workerThreads,
-                    ct);
-                processingInputPaths = new List<string> { processingInputPath };
-                var stitchedDuration = await TryGetVideoDurationSecondsAsync(processingInputPath, ct);
-                if (stitchedDuration > 0)
-                {
-                    effectiveDuration = stitchedDuration;
-                    job.DurationSeconds = stitchedDuration;
-                }
-                _logger.LogInformation(
-                    "Low-RAM multisource preconcat enabled: jobId={jobId}, input={input}, segments={segments}",
-                    job.JobId,
-                    processingInputPath,
-                    multiInputConcatSegments.Count);
-            }
-
-            var targetMb = Math.Clamp(job.Request.TargetSizeMb, 0.1, 2048);
-            var desiredTargetMb = isVidcovMode ? 1.2 : targetMb;
-            var sourceAudioFlags = new List<bool>(processingInputPaths.Count);
-            foreach (var inputPath in processingInputPaths)
-            {
-                sourceAudioFlags.Add(await TryHasAudioStreamAsync(inputPath, ct));
-            }
-            var includeAudio = !(job.Request.MuteAudio ?? false) && !isVidcovMode && sourceAudioFlags.Any(x => x);
-            var audioKbps = includeAudio
-                ? (mode == EncodingMode.MAX_QUALITY ? 128 : (lowRamBalancedProfile ? (shortClipQualityBoost ? 96 : 80) : 96))
-                : 0;
-            var capTotalKbps = (desiredTargetMb * 8192.0) / Math.Max(1, effectiveDuration);
-            var capVideoKbps = Math.Max(80, capTotalKbps - audioKbps);
-            // Prefer smaller files while keeping a sane quality floor for 720p.
-            var qualityVideoKbps = mode switch
-            {
-                EncodingMode.ULTRA_SAFE => 700,
-                EncodingMode.MAX_QUALITY => 1600,
-                _ => lowRamBalancedProfile ? (shortClipQualityBoost ? 900 : 550) : 1100
-            };
-            var desiredVideoKbps = (int)Math.Round(Math.Min(capVideoKbps, qualityVideoKbps) * 0.98);
-
-            int minKbps;
-            int maxKbps;
-            if (isVidcovMode)
-            {
-                // Vidcov should stay compact (~0.8-1.5 MB) even with many short segments.
-                var minTargetKbps = (int)Math.Floor((0.8 * 8192.0 / Math.Max(1, effectiveDuration)) * 0.96);
-                var maxTargetKbps = (int)Math.Ceiling((1.5 * 8192.0 / Math.Max(1, effectiveDuration)) * 0.99);
-                minKbps = Math.Clamp(minTargetKbps, 60, 1800);
-                maxKbps = Math.Clamp(maxTargetKbps, Math.Max(minKbps, 90), 1800);
-            }
-            else
-            {
-                minKbps = mode == EncodingMode.ULTRA_SAFE ? 120 : 180;
-                maxKbps = mode == EncodingMode.ULTRA_SAFE ? 1800 : 12000;
-            }
-
-            var videoKbps = Math.Clamp(desiredVideoKbps, minKbps, maxKbps);
-            var bitrate = $"{videoKbps}k";
-
-            // Match preview behavior: fill viewport and apply user vertical shift.
-            var offsetPx = Math.Clamp(job.Request.VerticalOffsetPx, -viewportTarget.Item2, viewportTarget.Item2);
-            var offsetExprStr = $"(ih-oh)/2+{offsetPx.ToString(CultureInfo.InvariantCulture)}";
-            // Escape commas for ffmpeg expression parser inside a filter option.
-            var cropYExpr = $"max(0\\,min(ih-oh\\,{offsetExprStr}))";
-            var preNormalizeBeforeConcat = isVidcovMode && processingInputPaths.Count > 1;
-
-            string sourceLabel;
-            string? audioSourceLabel = null;
-            var filterParts = new List<string>();
-            if (processingInputPaths.Count > 1)
-            {
-                var concatInputs = new StringBuilder();
-                var segIndex = 0;
-                for (var i = 0; i < processingInputPaths.Count; i++)
-                {
-                    var inputSegments = i < perInputSegmentRanges.Count
-                        ? perInputSegmentRanges[i]
-                        : new List<(double Start, double End)> { perInputTrimRanges[i] };
-                    foreach (var segment in inputSegments)
-                    {
-                        var trimStart = segment.Start.ToString(CultureInfo.InvariantCulture);
-                        var trimEnd = segment.End.ToString(CultureInfo.InvariantCulture);
-                        if (preNormalizeBeforeConcat)
-                        {
-                            filterParts.Add($"[{i}:v]trim=start={trimStart}:end={trimEnd},setpts=PTS-STARTPTS,settb=AVTB,scale={viewportTarget.Item1}:{viewportTarget.Item2}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={viewportTarget.Item1}:{viewportTarget.Item2}:(iw-ow)/2:{cropYExpr}[vsrc{segIndex}]");
-                        }
-                        else
-                        {
-                            filterParts.Add($"[{i}:v]trim=start={trimStart}:end={trimEnd},setpts=PTS-STARTPTS,settb=AVTB[vsrc{segIndex}]");
-                        }
-                        concatInputs.Append($"[vsrc{segIndex}]");
-                        if (includeAudio)
-                        {
-                            if (sourceAudioFlags[i])
-                            {
-                                filterParts.Add($"[{i}:a]atrim=start={trimStart}:end={trimEnd},asetpts=PTS-STARTPTS[aud{segIndex}]");
-                            }
-                            else
-                            {
-                                var clipDuration = Math.Max(0.05, segment.End - segment.Start);
-                                filterParts.Add($"anullsrc=r=48000:cl=stereo,atrim=duration={clipDuration.ToString(CultureInfo.InvariantCulture)},asetpts=N/SR/TB[aud{segIndex}]");
-                            }
-                            concatInputs.Append($"[aud{segIndex}]");
-                        }
-                        segIndex++;
-                    }
-                }
-
-                if (includeAudio)
-                {
-                    filterParts.Add($"{concatInputs}concat=n={Math.Max(1, segmentCount)}:v=1:a=1:unsafe=1[vsrc][asrc]");
-                    audioSourceLabel = "[asrc]";
+                    args.AddRange(["-threads", "1", "-f", "concat", "-i", concatList]);
+                    filters.Add($"[0:v:0]settb=1/{plan.Fps},setpts=N[v0]");
+                    if (audio) filters.Add("[0:a:0]asetpts=N/SR/TB[a0]");
                 }
                 else
                 {
-                    filterParts.Add($"{concatInputs}concat=n={Math.Max(1, segmentCount)}:v=1:a=0:unsafe=1[vsrc]");
-                }
-                sourceLabel = "[vsrc]";
-            }
-            else if (selectedSegments.Count > 0)
-            {
-                var concatInputs = new StringBuilder();
-                for (var i = 0; i < selectedSegments.Count; i++)
-                {
-                    var seg = selectedSegments[i];
-                    filterParts.Add($"[0:v]trim=start={seg.Start.ToString(CultureInfo.InvariantCulture)}:end={seg.End.ToString(CultureInfo.InvariantCulture)},setpts=PTS-STARTPTS,settb=AVTB[v{i}]");
-                    concatInputs.Append($"[v{i}]");
-                    if (includeAudio)
+                    for (var i = 0; i < plan.Timeline.Count; i++)
                     {
-                        filterParts.Add($"[0:a]atrim=start={seg.Start.ToString(CultureInfo.InvariantCulture)}:end={seg.End.ToString(CultureInfo.InvariantCulture)},asetpts=PTS-STARTPTS[a{i}]");
-                        concatInputs.Append($"[a{i}]");
+                        var segment = plan.Timeline[i];
+                        AddSegment(args, filters, inputs[segment.Input], sources[segment.Input], i, segment, request, plan, audio);
+                    }
+                    overlayIndex = plan.Timeline.Count;
+                    if (plan.Timeline.Count > 1)
+                    {
+                        var labels = string.Concat(Enumerable.Range(0, plan.Timeline.Count).Select(i => audio ? $"[v{i}][a{i}]" : $"[v{i}]"));
+                        videoLabel = "[joined]";
+                        audioLabel = audio ? "[audio]" : "";
+                        filters.Add($"{labels}concat=n={plan.Timeline.Count}:v=1:a={(audio ? 1 : 0)}{videoLabel}{audioLabel}");
                     }
                 }
 
-                if (includeAudio)
+                if (overlay is not null)
                 {
-                    filterParts.Add($"{concatInputs}concat=n={selectedSegments.Count}:v=1:a=1:unsafe=1[vsrc][asrc]");
-                    audioSourceLabel = "[asrc]";
+                    args.AddRange(["-i", overlay]);
+                    filters.Add($"[{overlayIndex}:v:0]scale={plan.Width}:{plan.Height}:force_original_aspect_ratio=decrease,setsar=1[overlay]");
+                    filters.Add($"{videoLabel}[overlay]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuv420p[result]");
+                    videoLabel = "[result]";
+                }
+
+                var rate = $"{plan.VideoKbps}k";
+                args.AddRange(["-filter_complex", string.Join(';', filters), "-map", videoLabel,
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", rate, "-threads", plan.LowMemory ? "1" : "2"]);
+                if (twoPass)
+                {
+                    args.AddRange(["-pass", pass.ToString(CultureInfo.InvariantCulture), "-passlogfile", passlog]);
                 }
                 else
                 {
-                    filterParts.Add($"{concatInputs}concat=n={selectedSegments.Count}:v=1:a=0:unsafe=1[vsrc]");
+                    args.AddRange(["-maxrate", rate, "-bufsize", $"{plan.VideoKbps * 2}k", "-preset", plan.LowMemory ? "superfast" : "veryfast"]);
+                    if (plan.LowMemory) args.AddRange(["-tune", "zerolatency", "-x264-params", "ref=1:rc-lookahead=0:sync-lookahead=0"]);
                 }
-                sourceLabel = "[vsrc]";
+                if (audio) args.AddRange(["-map", audioLabel, "-c:a", "aac", "-b:a", $"{plan.AudioKbps}k"]);
+                else args.Add("-an");
+                if (firstPass) args.AddRange(["-f", "null", OperatingSystem.IsWindows() ? "NUL" : "/dev/null"]);
+                else args.AddRange(["-movflags", "+faststart", "-f", "mp4", partPath]);
+
+                var nextPercent = firstPass ? (startPercent + 100) / 2 : 100;
+                await RunProcessAsync(job, args, startPercent, nextPercent, plan.DurationSeconds, ct);
+                startPercent = nextPercent;
             }
-            else
+
+            if (new FileInfo(partPath).Length > plan.LimitBytes) throw new VideoExportException("video_size_limit_exceeded");
+            var media = await MediaTools.ReadVideoTimingAsync(partPath, ct);
+            var frames = plan.Timeline.Sum(x => x.Frames);
+            var expected = frames / (double)plan.Fps;
+            var frameDuration = 1d / plan.Fps;
+            if (media.Frames != frames || Math.Abs(media.Duration - expected) > frameDuration ||
+                media.AudioTracks.Count != (plan.HasAudio ? 1 : 0) ||
+                media.AudioTracks.Any(a => a.Duration <= 0 || Math.Abs(a.Start - media.Start) > frameDuration ||
+                    Math.Abs(a.Start + a.Duration - media.Start - media.Duration) > frameDuration))
+                throw new InvalidDataException("Rendered duration or audio streams differ from the export plan.");
+
+            lock (_admissionLock)
             {
-                sourceLabel = "[0:v]";
+                ct.ThrowIfCancellationRequested();
+                File.Move(partPath, job.OutputPath);
+                job.RelativeOutputPath = $"video-out/{Path.GetFileName(job.OutputPath)}";
+                job.Progress = "100%";
+                job.Status = FfmpegJobStatus.SUCCEEDED;
             }
-
-            if (preNormalizeBeforeConcat)
-            {
-                filterParts.Add($"{sourceLabel}null[vviewport]");
-            }
-            else
-            {
-                filterParts.Add($"{sourceLabel}scale={viewportTarget.Item1}:{viewportTarget.Item2}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={viewportTarget.Item1}:{viewportTarget.Item2}:(iw-ow)/2:{cropYExpr}[vviewport]");
-            }
-
-            var cropWidthPx = Math.Clamp((int)Math.Round(viewportTarget.Item1 * cropWNorm), 2, viewportTarget.Item1);
-            if ((cropWidthPx & 1) != 0) cropWidthPx -= 1;
-            if (cropWidthPx < 2) cropWidthPx = 2;
-
-            var cropHeightPx = Math.Clamp((int)Math.Round(viewportTarget.Item2 * cropHNorm), 2, viewportTarget.Item2);
-            if ((cropHeightPx & 1) != 0) cropHeightPx -= 1;
-            if (cropHeightPx < 2) cropHeightPx = 2;
-
-            var cropLeftPx = (int)Math.Round((viewportTarget.Item1 - cropWidthPx) * cropXNorm);
-            var cropTopPx = (int)Math.Round((viewportTarget.Item2 - cropHeightPx) * cropYNorm);
-            cropLeftPx = Math.Clamp(cropLeftPx, 0, Math.Max(0, viewportTarget.Item1 - cropWidthPx));
-            cropTopPx = Math.Clamp(cropTopPx, 0, Math.Max(0, viewportTarget.Item2 - cropHeightPx));
-
-            var cropApplied = cropWidthPx < viewportTarget.Item1 || cropHeightPx < viewportTarget.Item2 || cropLeftPx > 0 || cropTopPx > 0;
-            var outputTargetW = viewportTarget.Item1;
-            var outputTargetH = viewportTarget.Item2;
-            if (cropApplied)
-            {
-                var cropAspect = cropWidthPx / (double)cropHeightPx;
-                var standard = GetStandardCropOutput(cropAspect, lowRamBalancedProfile, shortClipQualityBoost, mode == EncodingMode.ULTRA_SAFE);
-                outputTargetW = standard.Width;
-                outputTargetH = standard.Height;
-            }
-
-            filterParts.Add($"[vviewport]crop={cropWidthPx}:{cropHeightPx}:{cropLeftPx}:{cropTopPx},scale={outputTargetW}:{outputTargetH}:flags=lanczos,fps={targetFps},format=yuv420p[vcrop]");
-            if (!string.IsNullOrWhiteSpace(overlayAbsolutePath))
-            {
-                var overlayInputIndex = processingInputPaths.Count;
-                filterParts.Add($"[{overlayInputIndex}:v]scale={outputTargetW}:{outputTargetH}:force_original_aspect_ratio=decrease[ovr]");
-                filterParts.Add($"[vcrop][ovr]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuv420p[v]");
-            }
-            else
-            {
-                filterParts.Add("[vcrop]null[v]");
-            }
-            var filter = string.Join(';', filterParts);
-
-            var passlog = Path.Combine(Path.GetDirectoryName(job.OutputPath) ?? ".", $"pass-{job.JobId:N}");
-
-            if (mode == EncodingMode.MAX_QUALITY)
-            {
-                var nullOutput = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
-                var pass1 = new List<string> { "-y", "-threads", workerThreads.ToString(CultureInfo.InvariantCulture), "-filter_threads", "1", "-filter_complex_threads", "1" };
-                foreach (var inputPath in processingInputPaths) pass1.AddRange(new[] { "-i", inputPath });
-                if (!string.IsNullOrWhiteSpace(overlayAbsolutePath)) pass1.AddRange(new[] { "-i", overlayAbsolutePath });
-                pass1.AddRange(new[] { "-filter_complex", filter, "-map", "[v]", "-an", "-c:v", "libx264", "-b:v", bitrate, "-pass", "1", "-passlogfile", passlog, "-f", "mp4", nullOutput });
-
-                var pass2 = new List<string> { "-y", "-threads", workerThreads.ToString(CultureInfo.InvariantCulture), "-filter_threads", "1", "-filter_complex_threads", "1" };
-                foreach (var inputPath in processingInputPaths) pass2.AddRange(new[] { "-i", inputPath });
-                if (!string.IsNullOrWhiteSpace(overlayAbsolutePath)) pass2.AddRange(new[] { "-i", overlayAbsolutePath });
-                pass2.AddRange(new[] { "-filter_complex", filter, "-map", "[v]", "-c:v", "libx264", "-b:v", bitrate, "-pass", "2", "-passlogfile", passlog });
-                if (includeAudio)
-                {
-                    if (!string.IsNullOrWhiteSpace(audioSourceLabel))
-                    {
-                        pass2.AddRange(new[] { "-map", audioSourceLabel, "-c:a", "aac", "-b:a", $"{audioKbps}k" });
-                    }
-                    else
-                    {
-                        pass2.AddRange(new[] { "-map", "0:a?", "-c:a", "aac", "-b:a", $"{audioKbps}k" });
-                    }
-                }
-                else
-                {
-                    pass2.Add("-an");
-                }
-                pass2.Add(job.OutputPath);
-                await RunProcessAsync(job, "ffmpeg", pass1, ct);
-                await RunProcessAsync(job, "ffmpeg", pass2, ct);
-                CleanupPassLogs(passlog);
-            }
-            else
-            {
-                var args = new List<string> { "-y", "-threads", workerThreads.ToString(CultureInfo.InvariantCulture), "-filter_threads", "1", "-filter_complex_threads", "1" };
-                foreach (var inputPath in processingInputPaths) args.AddRange(new[] { "-i", inputPath });
-                if (!string.IsNullOrWhiteSpace(overlayAbsolutePath)) args.AddRange(new[] { "-i", overlayAbsolutePath });
-                args.AddRange(new[] { "-filter_complex", filter, "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", bitrate });
-                if (isVidcovMode)
-                {
-                    // Keep VIDCOV output size predictable even with many stitched segments.
-                    var maxRate = $"{videoKbps}k";
-                    var bufSize = $"{Math.Max(120, videoKbps * 2)}k";
-                    args.AddRange(new[] { "-maxrate", maxRate, "-bufsize", bufSize, "-preset", "veryfast", "-movflags", "+faststart" });
-                }
-                else
-                {
-                    // Stable default for episod 10/20/30 on constrained hosts.
-                    if (lowRamBalancedProfile)
-                    {
-                        if (shortClipQualityBoost)
-                        {
-                            args.AddRange(new[] { "-preset", "superfast", "-x264-params", "threads=1:rc-lookahead=0:sync-lookahead=0:ref=2:bframes=0:scenecut=0", "-movflags", "+faststart" });
-                        }
-                        else
-                        {
-                            args.AddRange(new[] { "-preset", "ultrafast", "-tune", "zerolatency", "-x264-params", "threads=1:rc-lookahead=0:sync-lookahead=0:ref=1:bframes=0:scenecut=0:subme=0:me=dia:trellis=0:aq-mode=0:partitions=none:8x8dct=0", "-movflags", "+faststart" });
-                        }
-                    }
-                    else
-                    {
-                        args.AddRange(new[] { "-preset", "veryfast", "-x264-params", $"threads={workerThreads}", "-movflags", "+faststart" });
-                    }
-                }
-                if (includeAudio)
-                {
-                    if (!string.IsNullOrWhiteSpace(audioSourceLabel))
-                    {
-                        args.AddRange(new[] { "-map", audioSourceLabel, "-c:a", "aac", "-b:a", $"{audioKbps}k" });
-                    }
-                    else
-                    {
-                        args.AddRange(new[] { "-map", "0:a?", "-c:a", "aac", "-b:a", $"{audioKbps}k" });
-                    }
-                }
-                else
-                {
-                    args.Add("-an");
-                }
-                args.Add(job.OutputPath);
-                await RunProcessAsync(job, "ffmpeg", args, ct);
-            }
-
-            job.RelativeOutputPath = $"video-out/{Path.GetFileName(job.OutputPath)}";
-            job.Progress = "100%";
         }
         finally
         {
-            if (!string.IsNullOrWhiteSpace(tempWorkDir))
-            {
-                TryDeleteDirectory(tempWorkDir);
-            }
+            TryDeleteFile(partPath);
+            if (twoPass) CleanupPassLogs(passlog);
+            if (temporary is not null) TryDeleteDirectory(temporary);
         }
     }
 
-    private async Task<string> BuildConcatInputFromSegmentsAsync(
-        FfmpegJob job,
-        string inputPath,
-        List<(double Start, double End)> segments,
-        string tempDir,
-        int workerThreads,
-        CancellationToken ct)
+    private static List<string> NewCommand() =>
+        ["-hide_banner", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-filter_complex_threads", "1"];
+
+    private static void AddSegment(List<string> args, List<string> filters, string path, MediaTools.VideoTiming timing, int input,
+        VideoExportPlan.Segment segment, VideoProcessRequest request, VideoExportPlan plan, bool audio)
     {
-        var partPaths = new List<string>(segments.Count);
-        for (var i = 0; i < segments.Count; i++)
+        static string Number(double n) => n.ToString("0.#########", CultureInfo.InvariantCulture);
+        // A cut can lie inside the very last frame. Keep the picture on screen at the cut, then
+        // move both timelines together; seeking directly to the cut can discard that frame.
+        var lead = timing.Frames is > 0 ? Math.Min(segment.Start, timing.Duration / timing.Frames.Value) : 0;
+        var seek = timing.SeekOffset + (segment.Start - lead);
+        args.AddRange(["-threads", "1", "-ss", Number(seek), "-t", Number(segment.Length + lead), "-i", path]);
+        var viewport = BuildViewportFilter(request, segment.Clip, plan);
+        // Cap both streams at the same frame boundary, including the last fractional atempo window.
+        filters.Add($"[{input}:v:0]settb=AVTB,setpts=(PTS-{Number(lead)}/TB)/{Number(segment.Speed)},{viewport}," +
+            $"tpad=stop_mode=clone:stop=-1,fps={plan.Fps}:start_time=0:round=up,trim=end_frame={segment.Frames},setpts=N/({plan.Fps}*TB),format=yuv420p[v{input}]");
+        if (!audio) return;
+        var samples = (long)segment.Frames * 48000 / plan.Fps;
+        var sound = "anullsrc=r=48000:cl=stereo";
+        if (segment.Track >= 0)
         {
-            var seg = segments[i];
-            var partPath = Path.Combine(tempDir, $"part-{i:000}.ts");
-            partPaths.Add(partPath);
-            var cutArgs = new List<string>
-            {
-                "-y",
-                "-threads", workerThreads.ToString(CultureInfo.InvariantCulture),
-                "-ss", seg.Start.ToString(CultureInfo.InvariantCulture),
-                "-to", seg.End.ToString(CultureInfo.InvariantCulture),
-                "-i", inputPath,
-                "-map", "0:v:0",
-                "-map", "0:a?",
-                "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
-                "-fflags", "+genpts",
-                "-f", "mpegts",
-                partPath
-            };
-            await RunProcessAsync(job, "ffmpeg", cutArgs, ct);
+            // Trim the lead or insert missing samples before changing tempo. Do not reset the track's own start.
+            sound = $"[{input}:a:{segment.Track}]asetpts=PTS-{Number(lead)}/TB,aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo";
+            if (segment.Speed < 0.5) sound += $",atempo=0.5,atempo={Number(segment.Speed * 2)}";
+            else if (segment.Speed != 1) sound += $",atempo={Number(segment.Speed)}";
+            sound += ",apad";
         }
+        filters.Add($"{sound},atrim=end_sample={samples},asetpts=N/SR/TB[a{input}]");
+    }
 
-        var listPath = Path.Combine(tempDir, "concat-list.txt");
-        var listLines = partPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'").ToArray();
-        await File.WriteAllLinesAsync(listPath, listLines, ct);
-
-        var concatPath = Path.Combine(tempDir, "concat.ts");
-        var concatArgs = new List<string>
+    internal static string BuildViewportFilter(VideoProcessRequest request, VideoProcessClip? clip, VideoExportPlan plan)
+    {
+        var transform = ((clip?.FlipH ?? request.FlipH) == true ? "hflip," : "") +
+                        ((clip?.FlipV ?? request.FlipV) == true ? "vflip," : "");
+        transform += (((clip?.RotateDeg ?? request.RotateDeg ?? 0) % 360 + 360) % 360) switch
         {
-            "-y",
-            "-threads", workerThreads.ToString(CultureInfo.InvariantCulture),
-            "-f", "concat",
-            "-safe", "0",
-            "-i", listPath,
-            "-c", "copy",
-            "-f", "mpegts",
-            concatPath
+            90 => "transpose=clock,",
+            180 => "hflip,vflip,",
+            270 => "transpose=cclock,",
+            0 => "",
+            _ => throw new ArgumentOutOfRangeException(nameof(request.RotateDeg))
         };
-        await RunProcessAsync(job, "ffmpeg", concatArgs, ct);
-        if (!File.Exists(concatPath))
+        var width = plan.ViewportWidth;
+        var height = plan.ViewportHeight;
+        if (request.OutputAspectRatio is null)
         {
-            throw new InvalidOperationException("failed to build preconcat input");
+            var offset = request.VerticalOffsetPx / (plan.Profile == "VIDCOV" ? 404 : 720) * height;
+            var cropY = FormattableString.Invariant($"max(0\\,min(ih-oh\\,(ih-oh)/2+{offset}))");
+            var crop = plan.LegacyCrop;
+            var legacy = $"{transform}scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={width}:{height}:(iw-ow)/2:{cropY},setsar=1";
+            if (crop.Width != width || crop.Height != height)
+                legacy += $",crop={crop.Width}:{crop.Height}:{crop.X}:{crop.Y},scale={plan.Width}:{plan.Height}:flags=lanczos";
+            return legacy;
         }
 
-        return concatPath;
+        // Crop the rotated source first. A large zoom must not allocate an 8x intermediate image.
+        var zoom = Math.Clamp(clip?.Zoom ?? 1, 1, 8);
+        var x = Math.Clamp(clip?.OffsetX ?? 0.5, 0, 1);
+        var y = Math.Clamp(clip?.OffsetY ?? 0.5, 0, 1);
+        var aspect = request.OutputAspectRatio.Value;
+        const string sar = "if(gt(sar,0),sar,1)";
+        var cropW = FormattableString.Invariant($"max(2,min(iw,ih*{aspect}/{sar})/{zoom})");
+        var cropH = FormattableString.Invariant($"max(2,min(ih,iw*{sar}/{aspect})/{zoom})");
+        return FormattableString.Invariant($"{transform}crop='{cropW}':'{cropH}':(iw-ow)*{x}:(ih-oh)*{y}:exact=1,scale={width}:{height}:flags=lanczos,setsar=1");
     }
 
-    private async Task<string> BuildConcatInputFromMultiSourceSegmentsAsync(
-        FfmpegJob job,
-        IReadOnlyList<string> inputPaths,
-        List<(int InputIndex, double Start, double End)> segments,
-        string tempDir,
-        int workerThreads,
-        CancellationToken ct)
+    private async Task<string> RenderSegmentsAsync(FfmpegJob job, VideoExportPlan plan, IReadOnlyList<string> inputs,
+        IReadOnlyList<MediaTools.VideoTiming> sources, string directory, CancellationToken ct)
     {
-        var partPaths = new List<string>(segments.Count);
-        for (var i = 0; i < segments.Count; i++)
+        var files = new List<string>();
+        double elapsed = 0;
+        for (var i = 0; i < plan.Timeline.Count; i++)
         {
-            var seg = segments[i];
-            if (seg.InputIndex < 0 || seg.InputIndex >= inputPaths.Count)
-            {
-                throw new InvalidOperationException("invalid multisource segment index");
-            }
-
-            var sourcePath = inputPaths[seg.InputIndex];
-            var partPath = Path.Combine(tempDir, $"part-{i:000}.ts");
-            partPaths.Add(partPath);
-            var cutArgs = new List<string>
-            {
-                "-y",
-                "-threads", workerThreads.ToString(CultureInfo.InvariantCulture),
-                "-ss", seg.Start.ToString(CultureInfo.InvariantCulture),
-                "-to", seg.End.ToString(CultureInfo.InvariantCulture),
-                "-i", sourcePath,
-                "-map", "0:v:0",
-                "-map", "0:a?",
-                "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
-                "-fflags", "+genpts",
-                "-f", "mpegts",
-                partPath
-            };
-            await RunProcessAsync(job, "ffmpeg", cutArgs, ct);
+            var segment = plan.Timeline[i];
+            var args = NewCommand();
+            var filters = new List<string>();
+            AddSegment(args, filters, inputs[segment.Input], sources[segment.Input], 0, segment, job.Request, plan, plan.HasAudio);
+            args.AddRange(["-filter_complex", string.Join(';', filters), "-map", "[v0]", "-c:v", "libx264",
+                "-threads", "1", "-preset", "ultrafast", "-crf", "18"]);
+            if (plan.HasAudio) args.AddRange(["-map", "[a0]", "-c:a", "pcm_s16le"]);
+            var name = $"part-{i:000}.mkv";
+            args.Add(Path.Combine(directory, name));
+            var length = segment.Length / segment.Speed;
+            await RunProcessAsync(job, args, elapsed * 50 / plan.DurationSeconds, (elapsed + length) * 50 / plan.DurationSeconds, length, ct);
+            elapsed += length;
+            files.Add($"file '{name}'");
         }
 
-        var listPath = Path.Combine(tempDir, "concat-list.txt");
-        var listLines = partPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'").ToArray();
-        await File.WriteAllLinesAsync(listPath, listLines, ct);
-
-        var concatPath = Path.Combine(tempDir, "concat.ts");
-        var concatArgs = new List<string>
-        {
-            "-y",
-            "-threads", workerThreads.ToString(CultureInfo.InvariantCulture),
-            "-f", "concat",
-            "-safe", "0",
-            "-i", listPath,
-            "-c", "copy",
-            "-f", "mpegts",
-            concatPath
-        };
-        await RunProcessAsync(job, "ffmpeg", concatArgs, ct);
-        if (!File.Exists(concatPath))
-        {
-            throw new InvalidOperationException("failed to build multisource preconcat input");
-        }
-
-        return concatPath;
+        var listPath = Path.Combine(directory, "concat-list.txt");
+        await File.WriteAllLinesAsync(listPath, files, ct);
+        return listPath;
     }
 
-    private async Task RunProcessAsync(FfmpegJob job, string fileName, List<string> args, CancellationToken ct)
+    private async Task RunProcessAsync(FfmpegJob job, List<string> args, double fromPercent, double untilPercent, double duration, CancellationToken ct)
     {
-        if (string.Equals(fileName, "ffmpeg", StringComparison.OrdinalIgnoreCase) && !args.Contains("-progress"))
-        {
-            // Force machine-readable progress lines (out_time_ms, progress=continue/end).
-            args.Insert(0, "pipe:2");
-            args.Insert(0, "-progress");
-            args.Insert(2, "-nostats");
-        }
-
-        var psi = new ProcessStartInfo { FileName = fileName, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        ct.ThrowIfCancellationRequested();
+        var psi = new ProcessStartInfo { FileName = "ffmpeg", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var process = new Process { StartInfo = psi };
         if (!process.Start()) throw new InvalidOperationException("failed to start process");
-        _runningProcesses[job.JobId] = process;
-        var outputTask = process.StandardOutput.ReadToEndAsync(ct);
+        var outputTask = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
         const int MaxDiagnosticChars = 32 * 1024;
         var stderrBuilder = new StringBuilder(MaxDiagnosticChars);
         var errorTask = Task.Run(async () =>
@@ -871,9 +523,15 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
                     var remaining = MaxDiagnosticChars - stderrBuilder.Length;
                     stderrBuilder.AppendLine(line.Length <= remaining ? line : line[..remaining]);
                 }
-                TryUpdateProgressFromFfmpegLine(job, line);
+                var elapsed = ReadElapsedSeconds(line);
+                if (elapsed is { } seconds)
+                {
+                    var fraction = Math.Clamp(seconds / duration, 0, 1);
+                    var pct = Math.Round(fromPercent + (untilPercent - fromPercent) * fraction);
+                    job.Progress = $"{Math.Min(99, pct)}%";
+                }
             }
-        }, ct);
+        });
         try
         {
             var waitExit = process.WaitForExitAsync(ct);
@@ -892,13 +550,6 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
                 }
             }
             await waitExit;
-            await errorTask;
-            var err = stderrBuilder.ToString();
-            if (process.ExitCode != 0)
-            {
-                throw new InvalidOperationException(string.IsNullOrWhiteSpace(err) ? $"process failed: {process.ExitCode}" : err);
-            }
-            _ = await outputTask;
         }
         finally
         {
@@ -906,121 +557,56 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
             }
-            _runningProcesses.TryRemove(job.JobId, out _);
+            await process.WaitForExitAsync(CancellationToken.None);
+            await Task.WhenAll(errorTask, outputTask);
+        }
+        if (process.ExitCode != 0)
+        {
+            var err = stderrBuilder.ToString();
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(err) ? $"process failed: {process.ExitCode}" : err);
         }
     }
 
-    private static void TryUpdateProgressFromFfmpegLine(FfmpegJob job, string line)
+    private static double? ReadElapsedSeconds(string line)
     {
-        if (job.DurationSeconds is null || job.DurationSeconds <= 0 || string.IsNullOrWhiteSpace(line)) return;
         var outTimeMs = FfmpegOutTimeMsRegex.Match(line);
-        if (outTimeMs.Success && long.TryParse(outTimeMs.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var elapsedUs))
-        {
-            var elapsedSecFromMs = elapsedUs / 1_000_000.0;
-            var pctFromMs = (int)Math.Round(Math.Clamp((elapsedSecFromMs / job.DurationSeconds.Value) * 100.0, 0, 99));
-            job.Progress = $"{pctFromMs}%";
-            return;
-        }
-
-        var m = FfmpegTimeRegex.Match(line);
-        if (!m.Success) return;
-
-        if (!double.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var hh)) return;
-        if (!double.TryParse(m.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var mm)) return;
-        if (!double.TryParse(m.Groups[3].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var ss)) return;
-        var elapsed = hh * 3600 + mm * 60 + ss;
-        var pct = (int)Math.Round(Math.Clamp((elapsed / job.DurationSeconds.Value) * 100.0, 0, 99));
-        job.Progress = $"{pct}%";
+        if (outTimeMs.Success && long.TryParse(outTimeMs.Groups[1].Value, CultureInfo.InvariantCulture, out var elapsedUs))
+            return elapsedUs / 1_000_000.0;
+        var match = FfmpegTimeRegex.Match(line);
+        if (!match.Success) return null;
+        return double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) * 3600 +
+               double.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) * 60 +
+               double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
     }
 
-    private static (int Width, int Height) GetStandardCropOutput(double cropAspect, bool lowRam, bool shortClipBoost, bool ultraSafe)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatus
     {
-        // Canonical outputs by target aspect:
-        // 16:9 -> landscape
-        // 1:1  -> square
-        // 9:16 -> portrait
-        // For low-RAM/ultra-safe we use reduced, but still standard, dimensions.
-        var landscape = ultraSafe
-            ? (720, 404)
-            : (lowRam ? (shortClipBoost ? (854, 480) : (640, 360)) : (1280, 720));
-        var square = ultraSafe
-            ? (720, 720)
-            : (lowRam ? (shortClipBoost ? (854, 854) : (640, 640)) : (960, 960));
-        var portrait = ultraSafe
-            ? (404, 720)
-            : (lowRam ? (shortClipBoost ? (480, 854) : (360, 640)) : (720, 1280));
-
-        var d169 = Math.Abs(cropAspect - (16.0 / 9.0));
-        var d11 = Math.Abs(cropAspect - 1.0);
-        var d916 = Math.Abs(cropAspect - (9.0 / 16.0));
-
-        if (d11 <= d169 && d11 <= d916) return square;
-        if (d916 <= d169 && d916 <= d11) return portrait;
-        return landscape;
+        public uint Length, Load;
+        public ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
     }
 
-    private (EncodingMode Mode, string Reason) ResolveMode(EncodingMode requested, double duration, int ramMb)
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+    internal static int ReadAvailableRamMb()
     {
-        if (requested == EncodingMode.VIDCOV)
+        if (OperatingSystem.IsWindows())
         {
-            return (EncodingMode.ULTRA_SAFE, "vidcov_requested");
+            var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+            return GlobalMemoryStatusEx(ref status) ? (int)(status.AvailablePhysical / (1024 * 1024)) : 0;
         }
 
-        // Keep BALANCED truly single-pass for production stability (low-RAM servers),
-        // instead of auto-upgrading short clips to MAX_QUALITY (2-pass).
-        var mode = requested == EncodingMode.BALANCED ? EncodingMode.BALANCED : requested;
-        var reason = requested == EncodingMode.BALANCED ? "balanced_requested" : "requested";
-
-        if (_opts.EnableRamBasedFallback)
-        {
-            var effective = Math.Max(0, ramMb - _opts.RamSafetyMarginMb);
-            _logger.LogInformation("RAM check: MemAvailable={available_mb}MB, effective={available_mb_effective}MB, margin={margin}MB", ramMb, effective, _opts.RamSafetyMarginMb);
-            if (mode == EncodingMode.MAX_QUALITY && effective < _opts.MinAvailableRamMbFor720p2Pass)
-            {
-                _logger.LogInformation("RAM fallback decision: {from_profile} -> {to_profile} (reason={reason})", mode, EncodingMode.BALANCED, "low_ram_for_2pass_720p");
-                return (EncodingMode.BALANCED, "low_ram_for_2pass_720p");
-            }
-
-            if (mode == EncodingMode.BALANCED && effective < _opts.MinAvailableRamMbFor720pAny)
-            {
-                _logger.LogInformation("RAM fallback decision: keep {profile} (reason={reason})", mode, "low_ram_for_720p_any");
-                return (EncodingMode.BALANCED, "low_ram_for_720p_any");
-            }
-        }
-
-        return (mode, reason);
-    }
-
-    private int ReadAvailableRamMb()
-    {
         try
         {
-            if (OperatingSystem.IsLinux() && File.Exists("/proc/meminfo"))
+            if (OperatingSystem.IsLinux())
             {
                 var line = File.ReadLines("/proc/meminfo").FirstOrDefault(x => x.StartsWith("MemAvailable:", StringComparison.Ordinal));
-                if (line is not null)
-                {
-                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 2 && long.TryParse(parts[1], out var kb)) return (int)(kb / 1024);
-                }
+                var parts = line?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts is { Length: >= 2 } && long.TryParse(parts[1], out var kb)) return (int)(kb / 1024);
             }
         }
-        catch { }
-
-        try
-        {
-            var psi = new ProcessStartInfo { FileName = "free", Arguments = "-m", RedirectStandardOutput = true, UseShellExecute = false };
-            using var p = Process.Start(psi);
-            if (p is null) return 0;
-            var text = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(1000);
-            var mem = text.Split('\n').FirstOrDefault(x => x.TrimStart().StartsWith("Mem:"));
-            if (mem is null) return 0;
-            var cols = mem.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (cols.Length >= 7 && int.TryParse(cols[6], out var available)) return available;
-        }
-        catch { }
-
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         return 0;
     }
 
@@ -1029,43 +615,6 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
         if (string.IsNullOrWhiteSpace(raw)) return null;
         if (string.Equals(raw, "VIDCOV", StringComparison.OrdinalIgnoreCase)) return EncodingMode.VIDCOV;
         return Enum.TryParse<EncodingMode>(raw, true, out var mode) ? mode : null;
-    }
-
-    private static bool HasCommand(string name)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo { FileName = "which", Arguments = name, RedirectStandardOutput = true, RedirectStandardError = true };
-            using var p = Process.Start(psi);
-            if (p is null) return false;
-            p.WaitForExit(2000);
-            return p.ExitCode == 0;
-        }
-        catch { return false; }
-    }
-
-    private static async Task<double> TryGetVideoDurationSecondsAsync(string absolutePath, CancellationToken ct)
-    {
-        var args = new List<string> { "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", absolutePath };
-        var psi = new ProcessStartInfo { FileName = "ffprobe", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = new Process { StartInfo = psi };
-        if (!p.Start()) return 0;
-        var output = await p.StandardOutput.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-        return double.TryParse(output.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var duration) ? duration : 0;
-    }
-
-    private static async Task<bool> TryHasAudioStreamAsync(string absolutePath, CancellationToken ct)
-    {
-        var args = new List<string> { "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "default=nokey=1:noprint_wrappers=1", absolutePath };
-        var psi = new ProcessStartInfo { FileName = "ffprobe", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = new Process { StartInfo = psi };
-        if (!p.Start()) return false;
-        var output = await p.StandardOutput.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-        return p.ExitCode == 0 && !string.IsNullOrWhiteSpace(output);
     }
 
     private static void CleanupPassLogs(string passLogBase)
@@ -1095,7 +644,7 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
     {
         var now = DateTimeOffset.UtcNow;
         var changed = false;
-        foreach (var job in _jobs.Values.Where(j => j.Status == FfmpegJobStatus.QUEUED && j.TtlAtUtc < now))
+        foreach (var job in _jobs.Values.Where(j => j.Status == FfmpegJobStatus.QUEUED && j.TtlAtUtc <= now))
         {
             job.Status = FfmpegJobStatus.EXPIRED;
             job.Error = "ttl_expired";
@@ -1113,49 +662,43 @@ internal sealed class FfmpegJobQueueService : BackgroundService, IFfmpegJobQueue
         PersistJobs();
     }
 
-    private void LoadJobs()
+    public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        try
+        await _jobStore.InitializeAsync(cancellationToken);
+        var jobs = await _jobStore.ReadAsync(cancellationToken);
+        foreach (var job in jobs.OrderBy(x => x.CreatedAtUtc))
         {
-            if (!File.Exists(_jobsPath)) return;
-            var jobs = JsonSerializer.Deserialize<List<FfmpegJob>>(File.ReadAllText(_jobsPath)) ?? new();
-            foreach (var job in jobs)
+            _jobs[job.JobId] = job;
+            if (job.Status == FfmpegJobStatus.RUNNING)
             {
-                if (job.Status == FfmpegJobStatus.RUNNING)
-                {
-                    job.Status = FfmpegJobStatus.FAILED;
-                    job.Error = "service_restarted";
-                }
-                _jobs[job.JobId] = job;
-                if (job.Status == FfmpegJobStatus.QUEUED && job.TtlAtUtc > DateTimeOffset.UtcNow)
-                {
-                    _queue.Enqueue(job.JobId);
-                    _signal.Release();
-                }
+                job.Status = FfmpegJobStatus.FAILED;
+                job.Error = "service_restarted";
+                TryDeleteFile(job.OutputPath + ".part");
             }
-            PersistJobs();
+            else if (job.Status == FfmpegJobStatus.QUEUED)
+            {
+                if (job.TtlAtUtc <= DateTimeOffset.UtcNow)
+                {
+                    job.Status = FfmpegJobStatus.EXPIRED;
+                    job.Error = "ttl_expired";
+                    continue;
+                }
+                _queue.Enqueue(job.JobId);
+                _signal.Release();
+            }
         }
-        catch { }
+        PersistJobs();
+        await base.StartAsync(cancellationToken);
     }
 
     private void PersistJobs()
     {
-        lock (_persistLock)
+        _jobStore.UpdateAsync(current =>
         {
-            var snapshot = _jobs.Values.OrderByDescending(x => x.CreatedAtUtc).Take(_opts.JobHistoryCap).ToList();
-            var tmp = Path.Combine(
-                Path.GetDirectoryName(_jobsPath) ?? ".",
-                $".{Path.GetFileName(_jobsPath)}.{Guid.NewGuid():N}.tmp");
-            var json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
-            try
-            {
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, _jobsPath, true);
-            }
-            finally
-            {
-                TryDeleteFile(tmp);
-            }
-        }
+            var completed = _jobs.Values.Where(x => x.Status is not (FfmpegJobStatus.QUEUED or FfmpegJobStatus.RUNNING))
+                .OrderByDescending(x => x.CreatedAtUtc);
+            foreach (var job in completed.Skip(_opts.JobHistoryCap)) _jobs.TryRemove(job.JobId, out _);
+            return _jobs.Values.OrderByDescending(x => x.CreatedAtUtc).ToList();
+        }).GetAwaiter().GetResult();
     }
 }

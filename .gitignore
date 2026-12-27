@@ -86,6 +86,8 @@ src/Jmaka.Api/video/*
 !src/Jmaka.Api/video/.gitkeep
 src/Jmaka.Api/video-out/*
 !src/Jmaka.Api/video-out/.gitkeep
+src/Jmaka.Api/video-overlays/*
+!src/Jmaka.Api/video-overlays/.gitkeep
 
 # Build outputs
 /dist/

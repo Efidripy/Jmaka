@@ -2,11 +2,11 @@
 
 ## Overview
 
-Jmaka ensures all output images are in JPEG format with embedded sRGB ICC color profiles. This document explains how color management works, its limitations, and best practices.
+Jmaka saves photos and image editor results as JPEG with an embedded sRGB ICC profile. Video overlay templates have a separate transparency contract.
 
 ## Output Invariant
 
-**ALL images saved by Jmaka have the following properties:**
+**Photos and image editor results**
 - Format: JPEG (quality: 92)
 - Color space: sRGB
 - ICC profile: Embedded sRGB ICC profile
@@ -15,19 +15,25 @@ Jmaka ensures all output images are in JPEG format with embedded sRGB ICC color 
 
 ## Implementation
 
+### AVIF, HEIC and HEIF input
+
+For a single still image, libheif decodes the primary item to 8-bit RGBA and applies the container's rotation and mirror properties. An EXIF orientation is applied only when the container has neither transform. Premultiplied samples are converted to straight alpha before compositing. The photo then follows the usual JPEG pipeline. The uploaded container and its metadata are discarded.
+
+The video overlay endpoint saves these formats as PNG with the alpha channel intact. Existing PNG, WebP and JPEG overlays retain their original format. HDR gain maps, depth data and wide-gamut color accuracy are outside the 8-bit output contract. See [ADR-0004](decisions/0004-avif-heic-import.md).
+
 ### NormalizeToSrgb Function
 
 The canonical color management function is `ImagePipelineService.NormalizeToSrgb()`. It performs the following operations **in order**:
 
 1. **Auto-Orient**: Apply EXIF orientation correction to pixels
 2. **Flatten Alpha**: Convert images with transparency to RGB with white background
-3. **Detect Non-sRGB**: Check for existing ICC profiles and log warnings
+3. **Diagnostics** — record only the presence of the input ICC profile. Reading its entries for logging is disabled on ImageSharp 3.1.12.
 4. **Strip Metadata**: Remove EXIF, XMP, IPTC (but keep ICC)
 5. **Embed sRGB ICC**: Add canonical sRGB ICC profile to output
 
 ### Order of Operations
 
-For all image processing pipelines:
+For the photo pipelines:
 1. Load image
 2. Apply pixel operations (resize, crop, color adjustments, filters)
 3. **Call NormalizeToSrgb() exactly once** before saving
@@ -35,7 +41,7 @@ For all image processing pipelines:
 
 ### Integration Points
 
-NormalizeToSrgb is called in all image save paths:
+NormalizeToSrgb is used for these photo operations:
 - `/upload` - Initial upload conversion
 - `/resize` - Resized versions
 - `/crop` - Cropped versions
@@ -84,7 +90,7 @@ ImageMagick (via Magick.NET) supports proper ICC color conversion, but:
 ### For Developers
 
 1. **Never bypass NormalizeToSrgb**: All image save paths must call it
-2. **Check logs**: Monitor warnings about non-sRGB profiles
+2. **Check logs** for the presence of input profiles. Check the actual color space separately with a trusted color management tool.
 3. **Order matters**: Always normalize AFTER pixel operations
 4. **Test with various inputs**: Use test images with different ICC profiles
 
@@ -96,23 +102,10 @@ The service logs detailed information for every normalization:
 
 ```
 NormalizeToSrgb: source=upload/abc123.jpg, format=Jpeg, size=1920x1080, 
-  hasAlpha=false, hasIcc=true, iccSize=560, colorSpace=RGB
+  hasAlpha=false, hasIcc=true, colorSpace=RGB
 ```
 
-For non-sRGB inputs, a warning is logged:
-
-```
-[WARN] NormalizeToSrgb: Input has non-sRGB ICC profile (description: AdobeRGB). 
-  ImageSharp cannot perform ICC color conversion. Pixel colors will not be transformed. 
-  For accurate color conversion, consider preprocessing with ImageMagick.
-```
-
-### Monitoring
-
-Monitor logs for:
-- Frequency of non-sRGB uploads
-- Color space distribution of uploads
-- Any unexpected color profile warnings
+The flag `hasIcc` reports only the presence of a profile. Logging skips the input ICC tables. Wide-gamut pixels still require preprocessing for accurate color conversion.
 
 ## Testing
 
@@ -120,9 +113,9 @@ Monitor logs for:
 
 Create test fixtures with various ICC profiles:
 - `test-srgb.jpg` - Standard sRGB (should process without warnings)
-- `test-adobergb.jpg` - AdobeRGB profile (should log warning)
-- `test-displayp3.png` - Display P3 profile (should log warning)
-- `test-prophoto.tif` - ProPhoto RGB profile (should log warning)
+- `test-adobergb.jpg` - AdobeRGB profile (hasIcc=true)
+- `test-displayp3.png` - Display P3 profile (hasIcc=true)
+- `test-prophoto.jpg` - ProPhoto RGB profile (hasIcc=true)
 - `test-no-icc.jpg` - No ICC profile (should embed sRGB)
 - `test-alpha.png` - PNG with transparency (should flatten to white)
 

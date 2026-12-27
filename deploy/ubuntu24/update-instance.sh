@@ -280,15 +280,22 @@ rollback_instance() {
   local app_dir="$2"
   local backup_dir="$3"
   local was_active="$4"
+  local stage="$5"
 
   echo "Rolling back $svc ..." >&2
-  systemctl stop "$svc" >/dev/null 2>&1 || true
-  rm -rf -- "$app_dir"
-  if [[ ! -d "$backup_dir" ]]; then
-    echo "ERROR: rollback backup missing: $backup_dir" >&2
-    return 1
+  # With both directories present the original app was never moved.
+  if [[ ! -d "$stage" || ! -d "$app_dir" ]]; then
+    if [[ ! -d "$backup_dir" || -L "$backup_dir" ]]; then
+      echo "ERROR: rollback backup missing: $backup_dir" >&2
+      if [[ "$was_active" -eq 0 ]]; then systemctl stop "$svc" || true; fi
+      return 1
+    fi
+    if [[ -d "$app_dir" ]]; then
+      systemctl stop "$svc" || return 1
+      mv -T -- "$app_dir" "$stage" || return 1
+    fi
+    mv -T -- "$backup_dir" "$app_dir" || return 1
   fi
-  mv -- "$backup_dir" "$app_dir"
   if [[ "$was_active" -eq 1 ]]; then
     systemctl start "$svc" || {
       echo "ERROR: old version could not be restarted for $svc" >&2
@@ -476,8 +483,20 @@ for idx in "${SELECTED_INDEXES[@]}"; do
   chmod -R a=rX "$stage"
 done
 
-update_failed=0
-failed_idx=""
+rollback_updates() {
+  local i idx
+  for ((i=${#SWITCHED_INDEXES[@]} - 1; i >= 0; i--)); do
+    idx="${SWITCHED_INDEXES[$i]}"
+    if ! rollback_instance "${INSTANCE_NAMES[$idx]}" "${INSTANCE_APPDIRS[$idx]}" \
+      "${BACKUP_DIRS[$idx]}" "${WAS_ACTIVE[$idx]}" "${STAGING_DIRS[$idx]}"; then
+      echo "ERROR: rollback failed for ${INSTANCE_NAMES[$idx]}, retaining recovery files." >&2
+      STAGING_DIRS[idx]=""
+    fi
+  done
+  cleanup_staging
+}
+
+trap rollback_updates EXIT
 for idx in "${SELECTED_INDEXES[@]}"; do
   svc="${INSTANCE_NAMES[$idx]}"
   app_dir="${INSTANCE_APPDIRS[$idx]}"
@@ -490,53 +509,18 @@ for idx in "${SELECTED_INDEXES[@]}"; do
   WAS_ACTIVE[idx]="$was_active"
 
   echo "=== Updating $svc (appDir=$app_dir) ==="
-  if [[ "$was_active" -eq 1 ]] && ! systemctl stop "$svc"; then
-    echo "ERROR: service stop failed: $svc" >&2
-    update_failed=1
-    failed_idx="$idx"
-    break
-  fi
+  SWITCHED_INDEXES+=("$idx")
+  if [[ "$was_active" -eq 1 ]]; then systemctl stop "$svc"; fi
 
   echo "Creating mandatory backup by rename: $backup_dir"
-  if ! mv -- "$app_dir" "$backup_dir"; then
-    echo "ERROR: backup creation failed; update aborted for $svc" >&2
-    if [[ "$was_active" -eq 1 ]]; then systemctl start "$svc" || true; fi
-    update_failed=1
-    failed_idx="$idx"
-    break
-  fi
-
-  if ! mv -- "$stage" "$app_dir"; then
-    echo "ERROR: staged app switch failed for $svc" >&2
-    rollback_instance "$svc" "$app_dir" "$backup_dir" "$was_active" || true
-    update_failed=1
-    failed_idx="$idx"
-    break
-  fi
-  STAGING_DIRS[idx]=""
-  SWITCHED_INDEXES+=("$idx")
-
-  if ! systemctl start "$svc" \
-    || ! wait_for_application "$svc" "${INSTANCE_PORTS[$idx]}" "${INSTANCE_BASEPATHS[$idx]}" \
-      "${INSTANCE_AUTH_USERS[$idx]}" "${INSTANCE_AUTH_PASSWORDS[$idx]}"; then
-    update_failed=1
-    failed_idx="$idx"
-    break
-  fi
+  mv -T -- "$app_dir" "$backup_dir"
+  mv -T -- "$stage" "$app_dir"
+  systemctl start "$svc"
+  wait_for_application "$svc" "${INSTANCE_PORTS[$idx]}" "${INSTANCE_BASEPATHS[$idx]}" \
+    "${INSTANCE_AUTH_USERS[$idx]}" "${INSTANCE_AUTH_PASSWORDS[$idx]}"
+  if [[ "$was_active" -eq 0 ]]; then systemctl stop "$svc"; fi
   echo "Updated $svc; rollback backup retained at $backup_dir"
 done
-
-if [[ "$update_failed" -eq 1 ]]; then
-  echo "Update failed at instance index $failed_idx; rolling back every switched instance." >&2
-  for ((i=${#SWITCHED_INDEXES[@]} - 1; i >= 0; i--)); do
-    idx="${SWITCHED_INDEXES[$i]}"
-    rollback_instance \
-      "${INSTANCE_NAMES[$idx]}" \
-      "${INSTANCE_APPDIRS[$idx]}" \
-      "${BACKUP_DIRS[$idx]}" \
-      "${WAS_ACTIVE[$idx]}" || true
-  done
-  exit 1
-fi
+trap cleanup_staging EXIT
 
 echo "All requested instances passed readiness validation."

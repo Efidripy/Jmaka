@@ -16,11 +16,11 @@ let cropState = {
   aspectLabel: '16:9',
   imgBox: null, // { x, y, w, h } in stage coords
   rect: { x: 0, y: 0, w: 0, h: 0 },
-  action: null, // { type: 'move'|'resize', handle?: 'tl'|'tr'|'bl'|'br', startRect, startX, startY, offsetX, offsetY }
+  action: null,
   busy: false,
+  rotateDeg: 0,
   zoom: 1,
-  imgPan: { x: 0, y: 0 },
-  imgPanAction: null // { startPointerX, startPointerY, startOffsetX, startOffsetY }
+  imgPan: { x: 0, y: 0 }
 };
 
 function setBusy(busy) {
@@ -29,9 +29,8 @@ function setBusy(busy) {
 }
 
 function showResult(obj) {
-  if (!result) return;
-
-  try { result.hidden = false; } catch { /* ignore */ }
+  if (!DEBUG_ENABLED || !result) return;
+  result.hidden = false;
 
   const text = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
   if (!result.textContent) {
@@ -378,13 +377,7 @@ function ensureTableRowForUpload(data, opts) {
     if (!sn) return;
 
     // Обновляем текущий "контекст" работы кнопок размеров
-    lastUpload = {
-      storedName: sn,
-      originalRelativePath: data.originalRelativePath,
-      previewRelativePath: data.previewRelativePath,
-      imageWidth: data.imageWidth,
-      imageHeight: data.imageHeight
-    };
+    lastUpload = data;
     setActiveRow(sn);
     updateSizeButtonsForCurrent();
 
@@ -442,13 +435,7 @@ async function loadHistory(preferStoredName) {
     const active = preferred || data[0];
 
     if (active && active.storedName) {
-      lastUpload = {
-        storedName: active.storedName,
-        originalRelativePath: active.originalRelativePath,
-        previewRelativePath: active.previewRelativePath,
-        imageWidth: active.imageWidth,
-        imageHeight: active.imageHeight
-      };
+      lastUpload = active;
       setActiveRow(active.storedName);
       updateSizeButtonsForCurrent();
       setMainPreviewFromItem(active);
@@ -528,15 +515,15 @@ function updateSizeButtonsForCurrent() {
   }
 }
 
-async function generateResize(width) {
-  if (!lastUpload || !lastUpload.storedName) {
+async function generateResize(storedName, width) {
+  if (!storedName) {
     return null;
   }
 
   const res = await fetch(toAbsoluteUrl('resize'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ storedName: lastUpload.storedName, width })
+    body: JSON.stringify({ storedName, width })
   });
 
   const text = await res.text();
@@ -570,26 +557,11 @@ if (sizeButtons) {
       setBusy(true);
       hint.textContent = `Оптимизирую до ${width}px...`;
 
-      const data = await generateResize(width);
+      btn.disabled = true;
+      const data = await generateResize(storedName, width);
       if (data && data.relativePath) {
-        const storedName = lastUpload && lastUpload.storedName;
-        if (!storedName) {
-          hint.textContent = t('Original not selected.');
-          return;
-        }
-
-        // Заполняем ячейку в таблице
         setCellLink(storedName, width, data.relativePath);
-
-        // Запоминаем, что этот размер уже создан
-        const u = uploads.get(storedName);
-        if (u) {
-          u.created.add(width);
-        }
-
-        // Отключаем кнопку, чтобы не делать дубликат
-        btn.disabled = true;
-
+        uploads.get(storedName)?.created.add(width);
         hint.textContent = t('Done.');
       } else {
         hint.textContent = t('Failed to create file.');
@@ -598,6 +570,7 @@ if (sizeButtons) {
       hint.textContent = t('Optimization error.');
       showResult(String(err));
     } finally {
+      updateSizeButtonsForCurrent();
       setBusy(false);
     }
   });
@@ -637,7 +610,7 @@ async function upload(files) {
 
     if (!res.ok) {
       showResult(data);
-      hint.textContent = t('Loading error.');
+      hint.textContent = t(data?.code || 'loadError');
       return;
     }
 
@@ -651,18 +624,8 @@ async function upload(files) {
       const makeActive = i === items.length - 1;
       ensureTableRowForUpload(it, { createdAt: it && it.createdAt, makeActive });
 
-      if (makeActive) {
-        lastUpload = {
-          storedName: it && it.storedName,
-          originalRelativePath: it && it.originalRelativePath,
-          previewRelativePath: it && it.previewRelativePath,
-          imageWidth: it && it.imageWidth,
-          imageHeight: it && it.imageHeight
-        };
-      }
+      if (makeActive) lastUpload = it;
     }
-
-    updateSizeButtonsForCurrent();
 
     // Ensure tools row becomes visible for the active item (even if we don't show the main preview).
     const activeItem = items.length > 0 ? items[items.length - 1] : null;
@@ -672,8 +635,10 @@ async function upload(files) {
       ? 'Файл загружен.'
       : `Загружено файлов: ${items.length}.`; 
   } catch (e) {
+    hint.textContent = t('loadError');
     showResult(String(e));
   } finally {
+    updateSizeButtonsForCurrent();
     setBusy(false);
   }
 }
@@ -771,54 +736,17 @@ document.addEventListener('paste', (e) => {
 });
 
 fileInput.addEventListener('change', () => {
-  const files = fileInput.files ? Array.from(fileInput.files) : [];
-
-  selectedFile = files[0] || null;
-
-  if (!selectedFile) {
-    if (preview) {
-      preview.style.display = 'none';
-      preview.removeAttribute('src');
-    }
-    resetSizeButtons();
-    hint.textContent = t('Click the disk icon, drag files, or paste from clipboard — they will upload automatically.');
-    showResult('');
-    return;
-  }
-
-  if (files.length > 15) {
-    if (preview) {
-      preview.style.display = 'none';
-      preview.removeAttribute('src');
-    }
-    resetSizeButtons();
-    hint.textContent = t('You can select up to 15 files at once.');
-    showResult({ error: 'too_many_files', max: 15, selected: files.length });
-    return;
-  }
-
-  // Пока файлы не загружены — сбрасываем lastUpload
-  lastUpload = null;
-  resetSizeButtons();
-  setMainPreviewFromItem(null);
-
-  // Превью локального файла больше не показываем (UI без превью).
-  if (preview) {
-    try { preview.removeAttribute('src'); } catch { /* ignore */ }
-    preview.style.display = 'none';
-  }
-
+  const files = Array.from(fileInput.files || []);
+  if (!files.length) return;
   hint.textContent = files.length === 1 ? 'Загружаю файл...' : `Загружаю файлов: ${files.length}...`;
-  showResult({
-    selectedFiles: files.map(f => ({ name: f.name, size: f.size, type: f.type }))
-  });
-
   upload(files);
 });
 
 function setCropBusy(busy) {
   cropState.busy = !!busy;
-  if (cropApplyBtn) cropApplyBtn.disabled = cropState.busy;
+  for (const button of [cropApplyBtn, cropRotateLeft, cropRotateRight, cropFullBtn, ...cropAspectBtns]) {
+    if (button) button.disabled = cropState.busy || !cropState.imgBox;
+  }
   if (cropCancelBtn) cropCancelBtn.disabled = cropState.busy;
   if (cropCloseBtn) cropCloseBtn.disabled = cropState.busy;
 }
@@ -831,146 +759,126 @@ function showCropRect() {
   cropRectEl.style.height = `${cropState.rect.h}px`;
 }
 
-function clampMoveRectToImgBox(x, y, w, h) {
+function cropImageSize() {
+  const { naturalWidth, naturalHeight } = cropImg;
+  return cropState.rotateDeg % 180
+    ? { w: naturalHeight, h: naturalWidth }
+    : { w: naturalWidth, h: naturalHeight };
+}
+
+function layoutCropImage() {
+  const size = cropImageSize();
+  const stage = cropStage.getBoundingClientRect();
+  if (!size.w || !size.h || !stage.width || !stage.height) return;
+
+  const scale = Math.min(stage.width / size.w, stage.height / size.h) * cropState.zoom;
+  const w = size.w * scale;
+  const h = size.h * scale;
+  const pan = cropState.imgPan;
+  const limitX = Math.abs(stage.width - w) / 2;
+  const limitY = Math.abs(stage.height - h) / 2;
+  pan.x = Math.max(-limitX, Math.min(pan.x, limitX));
+  pan.y = Math.max(-limitY, Math.min(pan.y, limitY));
+  cropImg.style.width = `${cropImg.naturalWidth * scale}px`;
+  cropImg.style.height = `${cropImg.naturalHeight * scale}px`;
+  cropImg.style.transform = `translate(${pan.x}px, ${pan.y}px) rotate(${cropState.rotateDeg}deg)`;
+  cropState.imgBox = { x: (stage.width - w) / 2 + pan.x, y: (stage.height - h) / 2 + pan.y, w, h };
+}
+
+function visibleCropBox() {
   const b = cropState.imgBox;
-  if (!b) return { x, y, w, h };
-
-  const maxX = b.x + b.w - w;
-  const maxY = b.y + b.h - h;
-
-  const nx = Math.min(Math.max(x, b.x), maxX);
-  const ny = Math.min(Math.max(y, b.y), maxY);
-
-  return { x: nx, y: ny, w, h };
+  const stage = cropStage.getBoundingClientRect();
+  const x = Math.max(0, b.x);
+  const y = Math.max(0, b.y);
+  return { x, y, w: Math.min(stage.width, b.x + b.w) - x, h: Math.min(stage.height, b.y + b.h) - y };
 }
 
-function computeImgBoxInStage() {
-  if (!cropStage || !cropImg) return null;
-
-  const stageRect = cropStage.getBoundingClientRect();
-  const stageW = stageRect.width;
-  const stageH = stageRect.height;
-  if (!stageW || !stageH) return null;
-
-  const natW = cropImg.naturalWidth || 0;
-  const natH = cropImg.naturalHeight || 0;
-  const z = typeof cropState.zoom === 'number' ? cropState.zoom : 1;
-  const hasPan = cropState.imgPan && (cropState.imgPan.x || cropState.imgPan.y);
-
-  // Если нет инфы о размере картинки — используем только boundingClientRect.
-  if (!natW || !natH || natW <= 0 || natH <= 0) {
-    const imgRect = cropImg.getBoundingClientRect();
-    const x0 = imgRect.left - stageRect.left;
-    const y0 = imgRect.top - stageRect.top;
-    const w0 = imgRect.width;
-    const h0 = imgRect.height;
-    if (w0 <= 1 || h0 <= 1) return null;
-    return { x: x0, y: y0, w: w0, h: h0 };
-  }
-
-  // Базовый прямоугольник содержимого (без zoom/pan), как отрисовывает object-fit: contain.
-  const imgAspect = natW / natH;
-  const stageAspect = stageW / stageH;
-
-  let baseW;
-  let baseH;
-
-  if (imgAspect > stageAspect) {
-    // шире контейнера: вписываем по ширине
-    baseW = stageW;
-    baseH = baseW / imgAspect;
-  } else {
-    // выше контейнера: вписываем по высоте
-    baseH = stageH;
-    baseW = baseH * imgAspect;
-  }
-
-  if (baseW <= 1 || baseH <= 1) return null;
-
-  // Без zoom/pan просто возвращаем базовую рамку (как раньше).
-  if (z === 1 && !hasPan) {
-    const offsetX = (stageW - baseW) / 2;
-    const offsetY = (stageH - baseH) / 2;
-    return { x: offsetX, y: offsetY, w: baseW, h: baseH };
-  }
-
-  // При zoom/pan <img> масштабируется относительно центра всего stage (width/height = 100%).
-  // Но реальное содержимое внутри него имеет размеры baseW/baseH. Чтобы получить рамку
-  // именно по содержимому, берём boundingClientRect img и корректируем его на разницу
-  // между размером элемента (stageW/stageH) и содержимого (baseW/baseH).
-  const imgRect = cropImg.getBoundingClientRect();
-  const xImg = imgRect.left - stageRect.left;
-  const yImg = imgRect.top - stageRect.top;
-
-  const w = baseW * z;
-  const h = baseH * z;
-  const x = xImg + (stageW - baseW) * z / 2;
-  const y = yImg + (stageH - baseH) * z / 2;
-
-  if (w <= 1 || h <= 1) return null;
-  return { x, y, w, h };
-}
-
-function applyCropImgTransform() {
-  if (!cropImg) return;
-  const z = typeof cropState.zoom === 'number' ? cropState.zoom : 1;
-  const pan = cropState.imgPan || { x: 0, y: 0 };
-
-  if (z === 1 && (!pan.x && !pan.y)) {
-    cropImg.style.transform = 'none';
-    return;
-  }
-
-  cropImg.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${z})`;
-}
-
-function cropSetZoom(zoom) {
-  if (!cropStage || !cropImg) return;
-  const MIN_ZOOM = 1;
-  const MAX_ZOOM = 5;
-  const z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom || 1));
-  cropState.zoom = z;
-  applyCropImgTransform();
-
-  const b = computeImgBoxInStage();
-  if (!b) return;
-  cropState.imgBox = b;
-
-  // После изменения зума гарантируем, что рамка остаётся в пределах изображения.
-  const r = clampMoveRectToImgBox(
-    cropState.rect.x,
-    cropState.rect.y,
-    cropState.rect.w,
-    cropState.rect.h
-  );
-  cropState.rect = r;
+function placeCropRect(x, y, w, h) {
+  const b = visibleCropBox();
+  const fit = Math.min(1, b.w / w, b.h / h);
+  w *= fit;
+  h *= fit;
+  x = Math.max(b.x, Math.min(x, b.x + b.w - w));
+  y = Math.max(b.y, Math.min(y, b.y + b.h - h));
+  cropState.rect = { x, y, w, h };
+  cropRectEl.hidden = false;
   showCropRect();
 }
 
 function cropZoomByFactor(factor) {
-  if (!cropState.open || cropState.busy) return;
-  if (!cropStage || !cropImg) return;
-  const current = typeof cropState.zoom === 'number' ? cropState.zoom : 1;
-  const next = current * (factor || 1);
-  cropSetZoom(next);
+  if (!cropState.open || cropState.busy || !cropState.imgBox) return;
+  const r = cropState.rect;
+  const zoom = Math.max(1, Math.min(5, cropState.zoom * factor));
+  const delta = zoom / cropState.zoom - 1;
+  const b = cropState.imgBox;
+  cropState.imgPan.x += (b.x + b.w / 2 - r.x - r.w / 2) * delta;
+  cropState.imgPan.y += (b.y + b.h / 2 - r.y - r.h / 2) * delta;
+  cropState.zoom = zoom;
+  layoutCropImage();
+  placeCropRect(r.x, r.y, r.w, r.h);
 }
 
 function initCropRect() {
-  const b = cropState.imgBox;
-  if (!b) return;
-
-  // стараемся взять ~80% площади по ширине, но чтобы влезало по высоте и держало выбранные пропорции
+  if (!cropState.imgBox) return;
+  const b = visibleCropBox();
   const aspect = getCropAspect();
-  const maxW = b.w * 0.85;
-  const maxWByH = b.h * aspect;
-  const w = Math.max(CROP_MIN_W, Math.min(maxW, maxWByH));
+  const w = Math.min(b.w, b.h * aspect, Math.max(CROP_MIN_W, b.w * 0.85));
   const h = w / aspect;
+  placeCropRect(b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h);
+}
 
-  const x = b.x + (b.w - w) / 2;
-  const y = b.y + (b.h - h) / 2;
+function fitCropImage() {
+  cropState.zoom = 1;
+  cropState.imgPan = { x: 0, y: 0 };
+  layoutCropImage();
+  if (!cropState.imgBox) return;
+  if (cropState.aspectLabel === 'full') {
+    const b = cropState.imgBox;
+    cropState.aspect = b.w / b.h;
+    placeCropRect(b.x, b.y, b.w, b.h);
+  } else {
+    initCropRect();
+  }
+}
 
-  cropState.rect = clampMoveRectToImgBox(x, y, w, h);
-  showCropRect();
+function reflowCrop(turn = 0) {
+  const b = cropState.imgBox;
+  if (!cropState.open || !b) return;
+  cropState.action = null;
+  const r = cropState.rect;
+  let x = (r.x - b.x) / b.w;
+  let y = (r.y - b.y) / b.h;
+  let w = r.w / b.w;
+  let h = r.h / b.h;
+  let panX = cropState.imgPan.x / b.w;
+  let panY = cropState.imgPan.y / b.h;
+  if (turn) {
+    // Поворачиваем выделение в долях исходника, без округления до сохранения.
+    [x, y, w, h] = turn > 0 ? [1 - y - h, x, h, w] : [y, 1 - x - w, h, w];
+    [panX, panY] = turn > 0 ? [-panY, panX] : [panY, -panX];
+    cropState.rotateDeg = (cropState.rotateDeg + turn + 360) % 360;
+    cropState.aspect = 1 / cropState.aspect;
+    cropState.aspectLabel = cropState.aspectLabel.split(':').reverse().join(':');
+    syncCropAspectButtons();
+  }
+  // Сохраняем приближение, пока вся выделенная область помещается в рабочее поле.
+  const stage = cropStage.getBoundingClientRect();
+  const size = cropImageSize();
+  if (!stage.width || !stage.height) return;
+  const fit = Math.min(stage.width / size.w, stage.height / size.h);
+  const scale = Math.min(fit * cropState.zoom, stage.width / (size.w * w), stage.height / (size.h * h));
+  cropState.zoom = scale / fit;
+  const keepVisible = (view, image, offset, length, pan) => {
+    const start = (view - image) / 2 + offset * image;
+    return Math.max(-start, Math.min(view - start - length * image, pan * image));
+  };
+  cropState.imgPan = {
+    x: keepVisible(stage.width, size.w * scale, x, w, panX),
+    y: keepVisible(stage.height, size.h * scale, y, h, panY)
+  };
+  layoutCropImage();
+  const box = cropState.imgBox;
+  placeCropRect(box.x + x * box.w, box.y + y * box.h, w * box.w, h * box.h);
 }
 
 function openCropModal() {
@@ -984,12 +892,10 @@ function openCropModal() {
   cropState.originalRelativePath = lastUpload.originalRelativePath;
   cropState.sourceRelativePath = `upload-original/${lastUpload.storedName}`;
   cropState.action = null;
-  cropState.zoom = 1;
-  cropState.imgPan = { x: 0, y: 0 };
-  cropState.imgPanAction = null;
-  if (cropImg) {
-    cropImg.style.transform = 'none';
-  }
+  cropState.imgBox = null;
+  cropState.rotateDeg = 0;
+  cropRectEl.hidden = true;
+  cropImg.style.visibility = 'hidden';
   setCropBusy(false);
 
   // Keep current aspect selection (default 16:9)
@@ -1003,7 +909,7 @@ function openCropModal() {
 
   // UI hint: show which file we are cropping + link to open it.
   if (cropSourceLabel) {
-    cropSourceLabel.textContent = `Режем оригинал: ${cropState.sourceRelativePath}`;
+    cropSourceLabel.textContent = lastUpload.originalName || lastUpload.storedName;
   }
   if (cropOpenOriginal) {
     cropOpenOriginal.href = sourceUrl;
@@ -1013,12 +919,13 @@ function openCropModal() {
   // Загружаем неизменённый оригинал в модалку. Если файла нет (старые записи), fallback на upload/.
   cropImg.dataset.fallbackTried = '';
   cropImg.onerror = () => {
-    if (cropImg.dataset.fallbackTried) return;
+    if (cropImg.dataset.fallbackTried) {
+      if (cropSourceLabel) cropSourceLabel.textContent = t('loadError');
+      if (cropOpenOriginal) cropOpenOriginal.hidden = true;
+      return;
+    }
     cropImg.dataset.fallbackTried = '1';
 
-    if (cropSourceLabel) {
-      cropSourceLabel.textContent = `Режем (fallback): ${cropState.originalRelativePath}`;
-    }
     if (cropOpenOriginal) {
       cropOpenOriginal.href = fallbackUrl;
       cropOpenOriginal.hidden = false;
@@ -1027,66 +934,30 @@ function openCropModal() {
     cropImg.src = fallbackUrl;
   };
 
-  cropImg.src = sourceUrl;
-  cropImg.alt = lastUpload.originalName || lastUpload.storedName || 'crop';
-
-  // После загрузки картинки вычислим box и инициализируем прямоугольник
   cropImg.onload = () => {
-    requestAnimationFrame(() => {
-      cropState.imgBox = computeImgBoxInStage();
-      initCropRect();
-    });
+    if (!cropState.open) return;
+    fitCropImage();
+    cropImg.style.visibility = '';
+    setCropBusy(false);
   };
-
-  // если картинка уже в кеше и onload может не сработать — попробуем через rAF
-  requestAnimationFrame(() => {
-    const b = computeImgBoxInStage();
-    if (b) {
-      cropState.imgBox = b;
-      initCropRect();
-    }
-  });
+  cropImg.alt = lastUpload.originalName || lastUpload.storedName;
+  cropImg.src = sourceUrl;
 }
 
 function closeCropModal() {
-  if (!cropModal) return;
+  if (!cropModal || cropState.busy) return;
   cropModal.hidden = true;
   cropState.open = false;
   cropState.action = null;
-  cropState.sourceRelativePath = null;
-  cropState.zoom = 1;
-  cropState.imgPan = { x: 0, y: 0 };
-  cropState.imgPanAction = null;
-  setCropBusy(false);
-
-  if (cropImg) {
-    cropImg.onerror = null;
-    delete cropImg.dataset.fallbackTried;
-    cropImg.style.transform = 'none';
-    cropImg.removeAttribute('src');
-    cropImg.alt = '';
-  }
-  if (cropSourceLabel) {
-    cropSourceLabel.textContent = '';
-  }
-  if (cropOpenOriginal) {
-    cropOpenOriginal.href = '#';
-    cropOpenOriginal.hidden = true;
-  }
-}
-
-function getPointerPosInStage(e) {
-  if (!cropStage) return { x: 0, y: 0 };
-  const r = cropStage.getBoundingClientRect();
-  return {
-    x: e.clientX - r.left,
-    y: e.clientY - r.top
-  };
+  cropState.imgBox = null;
+  cropImg.onload = cropImg.onerror = null;
+  cropImg.removeAttribute('src');
+  cropImg.alt = '';
+  cropOpenOriginal?.removeAttribute('href');
 }
 
 function clampResizeW(anchorX, anchorY, handle, desiredW) {
-  const b = cropState.imgBox;
-  if (!b) return Math.max(CROP_MIN_W, desiredW);
+  const b = visibleCropBox();
 
   // Доступное пространство от anchor до границы изображения
   let maxW;
@@ -1122,28 +993,16 @@ async function applyCrop() {
   if (!cropState.storedName || !cropImg || !cropStage) return;
 
   const b = cropState.imgBox;
-  if (!b || b.w <= 1 || b.h <= 1) return;
-
-  const natW = cropImg.naturalWidth;
-  const natH = cropImg.naturalHeight;
-  if (!natW || !natH) return;
-
-  // В реальности DOM-замеры ширины/высоты (getBoundingClientRect) могут дать немного
-  // разные коэффициенты по X и Y из-за округления. Чтобы не "ломать" пропорции
-  // выбранной рамки (1:1, 2:3, 16:9 и т.п.), берём единый scale.
-  const scaleX = natW / b.w;
-  const scaleY = natH / b.h;
-  const scale = (scaleX + scaleY) / 2;
-
-  const xInImg = cropState.rect.x - b.x;
-  const yInImg = cropState.rect.y - b.y;
-
+  if (!b) return;
+  const size = cropImageSize();
+  const r = cropState.rect;
   const req = {
     storedName: cropState.storedName,
-    x: Math.round(xInImg * scale),
-    y: Math.round(yInImg * scale),
-    width: Math.round(cropState.rect.w * scale),
-    height: Math.round(cropState.rect.h * scale)
+    rotateDeg: cropState.rotateDeg,
+    x: Math.round((r.x - b.x) * size.w / b.w),
+    y: Math.round((r.y - b.y) * size.h / b.h),
+    width: Math.max(1, Math.round(r.w * size.w / b.w)),
+    height: Math.max(1, Math.round(r.h * size.h / b.h))
   };
 
   try {
@@ -1172,9 +1031,10 @@ async function applyCrop() {
     cacheBust.set(cropState.storedName, Date.now());
 
     // Обновляем таблицу/превью из истории. Плюс сохраняем выделение на этой же записи.
-    await loadHistory(cropState.storedName);
+    await Promise.all([loadHistory(req.storedName), loadComposites()]);
 
     hint.textContent = t('Done. Resizes were reset and must be generated again.');
+    setCropBusy(false);
     closeCropModal();
   } catch (e) {
     hint.textContent = t('Crop error.');
@@ -1213,186 +1073,58 @@ function wireCropUI() {
     }
   });
 
-  // Drag (move) по прямоугольнику
-  cropRectEl.addEventListener('pointerdown', (e) => {
-    if (!cropState.open || cropState.busy) return;
-
-    const handle = e.target && e.target.dataset ? e.target.dataset.h : null;
-    const p = getPointerPosInStage(e);
-
-    const r = cropState.rect;
-
-    if (handle) {
-      cropState.action = {
-        type: 'resize',
-        handle,
-        startRect: { ...r },
-        startX: p.x,
-        startY: p.y
-      };
-    } else {
-      cropState.action = {
-        type: 'move',
-        startRect: { ...r },
-        offsetX: p.x - r.x,
-        offsetY: p.y - r.y
-      };
-    }
-
-    cropRectEl.setPointerCapture(e.pointerId);
-    e.preventDefault();
+  cropRotateLeft?.addEventListener('click', () => reflowCrop(-90));
+  cropRotateRight?.addEventListener('click', () => reflowCrop(90));
+  cropFullBtn?.addEventListener('click', () => {
+    cropState.aspectLabel = 'full';
+    syncCropAspectButtons();
+    fitCropImage();
   });
 
-  cropRectEl.addEventListener('pointermove', (e) => {
-    if (!cropState.open || cropState.busy) return;
-    if (!cropState.action) return;
-
-    const p = getPointerPosInStage(e);
-    const b = cropState.imgBox;
-    if (!b) return;
-
-    if (cropState.action.type === 'move') {
-      const w = cropState.rect.w;
-      const h = cropState.rect.h;
-      const x = p.x - cropState.action.offsetX;
-      const y = p.y - cropState.action.offsetY;
-      cropState.rect = clampMoveRectToImgBox(x, y, w, h);
-      showCropRect();
+  wireImageDrag(cropStage, cropState, e => {
+    if (!cropState.imgBox) return;
+    const rect = cropRectEl.contains(e.target);
+    return {
+      type: rect ? 'rect' : 'pan',
+      handle: e.target.dataset.h,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRect: { ...cropState.rect },
+      startPan: { ...cropState.imgPan }
+    };
+  }, (e, action) => {
+    const dx = e.clientX - action.startX;
+    const dy = e.clientY - action.startY;
+    const r = action.startRect;
+    if (action.type === 'pan') {
+      cropState.imgPan = { x: action.startPan.x + dx, y: action.startPan.y + dy };
+      layoutCropImage();
+      placeCropRect(r.x, r.y, r.w, r.h);
       return;
     }
-
-    // resize
-    const handle = cropState.action.handle;
-    const sr = cropState.action.startRect;
-
-    // anchor = противоположный угол
-    let ax, ay;
-    if (handle === 'br') {
-      ax = sr.x;
-      ay = sr.y;
-    } else if (handle === 'tr') {
-      ax = sr.x;
-      ay = sr.y + sr.h;
-    } else if (handle === 'bl') {
-      ax = sr.x + sr.w;
-      ay = sr.y;
-    } else {
-      // tl
-      ax = sr.x + sr.w;
-      ay = sr.y + sr.h;
+    const handle = action.handle;
+    if (!handle) {
+      placeCropRect(r.x + dx, r.y + dy, r.w, r.h);
+      return;
     }
-
-    // ограничим pointer в пределах изображения (чтобы не было отрицательных размеров)
-    const px = Math.min(Math.max(p.x, b.x), b.x + b.w);
-    const py = Math.min(Math.max(p.y, b.y), b.y + b.h);
-
-    const dx = Math.abs(px - ax);
-    const dy = Math.abs(py - ay);
-
-    const wFromX = dx;
-    const wFromY = dy * getCropAspect();
-
-    let desiredW = Math.min(wFromX, wFromY);
-    desiredW = clampResizeW(ax, ay, handle, desiredW);
-
-    const newW = desiredW;
-    const newH = newW / getCropAspect();
-
-    let x, y;
-    if (handle === 'br') {
-      x = ax;
-      y = ay;
-    } else if (handle === 'tr') {
-      x = ax;
-      y = ay - newH;
-    } else if (handle === 'bl') {
-      x = ax - newW;
-      y = ay;
-    } else {
-      x = ax - newW;
-      y = ay - newH;
-    }
-
-    cropState.rect = clampMoveRectToImgBox(x, y, newW, newH);
-    showCropRect();
+    const left = handle.endsWith('l');
+    const top = handle.startsWith('t');
+    const ax = left ? r.x + r.w : r.x;
+    const ay = top ? r.y + r.h : r.y;
+    const aspect = getCropAspect();
+    const dw = left ? -dx : dx;
+    const dh = top ? -dy : dy;
+    const desiredW = r.w + (dw + dh / aspect) / (1 + 1 / (aspect * aspect));
+    const w = clampResizeW(ax, ay, handle, desiredW);
+    const h = w / aspect;
+    placeCropRect(left ? ax - w : ax, top ? ay - h : ay, w, h);
   });
 
-  const endPointer = (e) => {
-    if (!cropState.open) return;
-    if (!cropState.action) return;
-    cropState.action = null;
-    try { cropRectEl.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-  };
-
-  cropRectEl.addEventListener('pointerup', endPointer);
-  cropRectEl.addEventListener('pointercancel', endPointer);
-
-  // Зум: колесо мыши по рабочему полю кадрирования
-  if (cropStage) {
-    cropStage.addEventListener('wheel', (e) => {
-      if (!cropState.open || cropState.busy) return;
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.93;
-      cropZoomByFactor(factor);
-    });
-
-    // Панорамирование изображения мышью (перетаскивание по полю)
-    cropStage.addEventListener('pointerdown', (e) => {
-      if (!cropState.open || cropState.busy) return;
-      const t = e.target;
-      // если клик по рамке или её ручкам — отдаём управление логике рамки
-      if (cropRectEl && (t === cropRectEl || cropRectEl.contains(t))) return;
-
-      const pan = cropState.imgPan || { x: 0, y: 0 };
-      cropState.imgPanAction = {
-        startPointerX: e.clientX,
-        startPointerY: e.clientY,
-        startOffsetX: pan.x || 0,
-        startOffsetY: pan.y || 0
-      };
-
-      try { cropStage.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      e.preventDefault();
-    });
-
-    cropStage.addEventListener('pointermove', (e) => {
-      if (!cropState.open || cropState.busy) return;
-      const act = cropState.imgPanAction;
-      if (!act) return;
-
-      const dx = e.clientX - act.startPointerX;
-      const dy = e.clientY - act.startPointerY;
-
-      cropState.imgPan = {
-        x: act.startOffsetX + dx,
-        y: act.startOffsetY + dy
-      };
-
-      applyCropImgTransform();
-
-      const b = computeImgBoxInStage();
-      if (b) {
-        cropState.imgBox = b;
-        const r = clampMoveRectToImgBox(
-          cropState.rect.x,
-          cropState.rect.y,
-          cropState.rect.w,
-          cropState.rect.h
-        );
-        cropState.rect = r;
-        showCropRect();
-      }
-    });
-
-    const endImgPan = (e) => {
-      if (!cropState.imgPanAction) return;
-      cropState.imgPanAction = null;
-      try { cropStage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-    };
-
-    cropStage.addEventListener('pointerup', endImgPan);
-    cropStage.addEventListener('pointercancel', endImgPan);
-  }
+  cropStage.addEventListener('wheel', e => {
+    if (!cropState.open || cropState.busy) return;
+    e.preventDefault();
+    cropZoomByFactor(e.deltaY < 0 ? 1.08 : 0.93);
+  }, { passive: false });
 
   // Горячие клавиши для CROP: = / - / Ctrl+0 (сброс зума)
   document.addEventListener('keydown', (e) => {
@@ -1412,26 +1144,11 @@ function wireCropUI() {
 
     if ((e.key === '0' || e.code === 'Digit0') && e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
-      cropState.imgPan = { x: 0, y: 0 };
-      cropState.imgPanAction = null;
-      cropSetZoom(1);
-      // переинициализируем рамку по вписанному изображению
-      const b = computeImgBoxInStage();
-      if (b) {
-        cropState.imgBox = b;
-        initCropRect();
-      }
+      fitCropImage();
     }
   });
 
-  // если окно/вьюпорт изменился — пересчитаем box и чуть поправим прямоугольник
-  window.addEventListener('resize', () => {
-    if (!cropState.open) return;
-    const b = computeImgBoxInStage();
-    if (!b) return;
-    cropState.imgBox = b;
-    initCropRect();
-  });
+  window.addEventListener('resize', () => reflowCrop());
 }
 
 // Клик по главному превью открывает интерфейс кадрирования
@@ -1468,12 +1185,14 @@ async function deleteComposite(relativePath, tr) {
     try { data = JSON.parse(text); } catch { data = text; }
 
     if (!res.ok) {
+      hint.textContent = t('Delete error.');
       showResult(data);
       return;
     }
 
     if (tr) tr.remove();
   } catch (e) {
+    hint.textContent = t('Delete error.');
     showResult(String(e));
   } finally {
     setBusy(false);

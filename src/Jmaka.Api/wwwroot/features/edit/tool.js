@@ -484,7 +484,7 @@ function renderImageEditPreview() {
   ctx.putImageData(adjusted, 0, 0);
 }
 
-async function loadImageEditBase(url) {
+async function loadImageEditBase(item, url) {
   if (!imageEditCanvas) return;
   const img = new Image();
   img.crossOrigin = 'anonymous';
@@ -493,6 +493,8 @@ async function loadImageEditBase(url) {
     img.onerror = reject;
     img.src = url;
   });
+
+  if (imageEditState.selected !== item) return;
 
   // Limit to reasonable size but consider both dimensions
   const maxDimension = 1280;
@@ -506,8 +508,8 @@ async function loadImageEditBase(url) {
     scale = Math.min(widthScale, heightScale);
   }
   
-  const width = Math.round(img.width * scale);
-  const height = Math.round(img.height * scale);
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
   imageEditCanvas.width = width;
   imageEditCanvas.height = height;
   const ctx = imageEditCanvas.getContext('2d');
@@ -518,11 +520,16 @@ async function loadImageEditBase(url) {
   scheduleImageEditRender();
 }
 
-function selectImageEditItem(item) {
+async function selectImageEditItem(item) {
+  if (imageEditState.busy) return;
+  imageEditState.originalImageData = null;
+  imageEditState.baseImage = null;
+  imageEditCanvas.width = 0;
+  imageEditApplyBtn.disabled = true;
   imageEditState.selected = item;
   imageEditState.storedName = item.storedName;
   imageEditState.baseUrl = item.url || item.previewUrl;
-  if (imageEditHint) imageEditHint.textContent = t('imageEditTuneAndSave');
+  if (imageEditHint) imageEditHint.textContent = t('loading');
   if (item.type === 'saved' && item.editParams) {
     imageEditState.params = cloneParams(item.editParams);
     imageEditState.selectedPreset = item.editParams.preset || 'None';
@@ -531,11 +538,15 @@ function selectImageEditItem(item) {
   }
   syncSliderUI();
   syncPresetButtons();
-  if (imageEditApplyBtn) imageEditApplyBtn.disabled = false;
-  if (imageEditState.baseUrl) {
-    loadImageEditBase(withCacheBust(imageEditState.baseUrl, item.storedName || ''));
-  }
   updateImageListActiveState();
+  try {
+    await loadImageEditBase(item, withCacheBust(imageEditState.baseUrl, item.storedName));
+    if (imageEditState.selected !== item) return;
+    if (imageEditHint) imageEditHint.textContent = t('Настройте параметры и сохраните.');
+    imageEditApplyBtn.disabled = false;
+  } catch {
+    if (imageEditState.selected === item && imageEditHint) imageEditHint.textContent = t('loadError');
+  }
 }
 
 function updateImageListActiveState() {
@@ -555,7 +566,7 @@ function buildImagePickerElement(item) {
   el.className = 'edit-pick-item';
   el.type = 'button';
   el.dataset.id = item.id;
-  el.setAttribute('aria-label', t('chooseImage') + ` ${item.name || item.id || ''}`);
+  el.setAttribute('aria-label', t('Выбрать изображение') + ` ${item.name || item.id || ''}`);
 
   const thumbUrl = item.thumbnailUrl || item.previewUrl || item.url || '';
 
@@ -581,11 +592,14 @@ function buildImagePickerElement(item) {
 }
 
 async function loadImageEditList() {
+  imageEditState.pending?.abort();
+  const controller = imageEditState.pending = new AbortController();
   try {
-    const res = await fetch(toAbsoluteUrl('history'), { cache: 'no-store' });
+    const res = await fetch(toAbsoluteUrl('history'), { cache: 'no-store', signal: controller.signal });
     const data = await res.json();
     if (!res.ok || !Array.isArray(data)) throw new Error('failed');
 
+    if (controller.signal.aborted) return;
     imageEditState.items = data
       .filter((it) => it && it.storedName)
       .map((it) => ({
@@ -607,56 +621,22 @@ async function loadImageEditList() {
     }
 
     if (!imageEditState.items.length && imageEditHint) {
-      imageEditHint.textContent = t('imageEditNoOriginals');
+      imageEditHint.textContent = t('Нет загруженных изображений.');
     }
 
     updateImageListActiveState();
   } catch (err) {
-    if (imageEditHint) imageEditHint.textContent = t('imageEditLoadListError');
-  }
-}
-
-async function saveImageEdit(itemOverride) {
-  const item = itemOverride || imageEditState.selected;
-  if (!item) return;
-  if (imageEditHint) imageEditHint.textContent = t('saving');
-  const payload = {
-    imageId: item.id,
-    preset: imageEditState.params?.preset || 'None',
-    color: imageEditState.params?.color,
-    light: imageEditState.params?.light,
-    details: imageEditState.params?.details,
-    scene: imageEditState.params?.scene
-  };
-  try {
-    const res = await fetch(toAbsoluteUrl(`images/${encodeURIComponent(item.id)}/save-edit`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data && data.error ? data.error : 'save failed');
-    if (imageEditHint) imageEditHint.textContent = t('saveDone');
-    await loadImageEditList();
-  } catch (err) {
-    if (imageEditHint) imageEditHint.textContent = t('saveError');
-  }
-}
-
-async function deleteImageEditItem(item) {
-  if (!item) return;
-  try {
-    const res = await fetch(toAbsoluteUrl(`images/${encodeURIComponent(item.id)}`), { method: 'DELETE' });
-    if (!res.ok) throw new Error(`delete failed (${res.status})`);
-    await loadImageEditList();
-  } catch (err) {
-    if (imageEditHint) imageEditHint.textContent = t('imageEditDeleteError');
+    if (!controller.signal.aborted && imageEditHint) imageEditHint.textContent = t('Не удалось загрузить список изображений.');
   }
 }
 
 function closeImageEdit() {
-  if (!imageEditModal) return;
+  if (!imageEditModal || imageEditState.busy) return;
+  imageEditState.pending?.abort();
   imageEditModal.hidden = true;
+  imageEditCanvas.width = 0;
+  imageEditState.baseImage = null;
+  imageEditState.storedName = null;
   imageEditState.open = false;
   imageEditState.selected = null;
   imageEditState.originalImageData = null;
@@ -668,7 +648,7 @@ function openImageEdit() {
   imageEditModal.hidden = false;
   imageEditState.open = true;
   resetImageEditParams();
-  if (imageEditHint) imageEditHint.textContent = t('imageEditSelectTopHint');
+  if (imageEditHint) imageEditHint.textContent = t('Выберите изображение из верхнего списка.');
   if (imageEditApplyBtn) imageEditApplyBtn.disabled = true;
   loadImageEditList();
 }
@@ -707,6 +687,7 @@ if (imageEditApplyBtn) {
     e.preventDefault();
     if (!imageEditState.open || !imageEditState.storedName) return;
     const payload = getImageEditPayload();
+    imageEditState.busy = true;
     
     try {
       if (imageEditApplyBtn) imageEditApplyBtn.disabled = true;
@@ -731,8 +712,8 @@ if (imageEditApplyBtn) {
 
       showResult(data);
       await loadComposites();
-      await loadImageEditList();
 
+      imageEditState.busy = false;
       hint.textContent = t('editCreated');
       closeImageEdit();
     } catch (e) {
@@ -740,7 +721,8 @@ if (imageEditApplyBtn) {
       showResult(String(e));
     } finally {
       setBusy(false);
-      if (imageEditApplyBtn) imageEditApplyBtn.disabled = false;
+      imageEditState.busy = false;
+      imageEditApplyBtn.disabled = !imageEditState.originalImageData;
     }
   });
 }

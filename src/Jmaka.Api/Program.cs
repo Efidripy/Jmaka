@@ -1,8 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using System.Globalization;
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 using System.Net;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -50,6 +47,7 @@ builder.Services.AddRazorPages();
 
 builder.Services.AddRateLimiter(options =>
 {
+    options.AddConcurrencyLimiter("audio-preview", limiter => limiter.PermitLimit = 2);
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
         RateLimitPartition.GetFixedWindowLimiter(
@@ -261,23 +259,19 @@ async Task DeleteCompositesForStoredNameAsync(string storedName, CancellationTok
 
     foreach (var it in removed)
     {
-        try
-        {
-            var abs = GetCompositeAbsolutePath(it);
-            if (!string.IsNullOrWhiteSpace(abs))
-            {
-                TryDeleteFile(abs);
-            }
-            if (!string.IsNullOrWhiteSpace(it.PreviewRelativePath) && string.Equals(it.Kind, "edit", StringComparison.OrdinalIgnoreCase))
-            {
-                var previewName = Path.GetFileName(it.PreviewRelativePath);
-                if (!string.IsNullOrWhiteSpace(previewName))
-                {
-                    TryDeleteFile(Path.Combine(editsPreviewDir, previewName));
-                }
-            }
-        }
-        catch { }
+        DeleteCompositeFiles(it);
+    }
+}
+
+void DeleteCompositeFiles(CompositeHistoryItem item)
+{
+    var path = GetCompositeAbsolutePath(item);
+    if (path is not null) TryDeleteFile(path);
+
+    if (string.Equals(item.Kind, "edit", StringComparison.OrdinalIgnoreCase))
+    {
+        var previewName = Path.GetFileName(item.PreviewRelativePath ?? item.RelativePath);
+        if (!string.IsNullOrEmpty(previewName)) TryDeleteFile(Path.Combine(editsPreviewDir, previewName));
     }
 }
 
@@ -313,8 +307,9 @@ async Task Migrate1260To1280Async(CancellationToken ct)
     await migrate1260Lock.WaitAsync(ct);
     try
     {
-        await historyStore.UpdateAsync(items =>
+        await historyStore.UpdateIfChangedAsync(items =>
         {
+            var changed = false;
             for (var i = 0; i < items.Count; i++)
             {
                 var it = items[i];
@@ -355,12 +350,14 @@ async Task Migrate1260To1280Async(CancellationToken ct)
                     }
                 }
 
+                if (!File.Exists(dstPath)) continue;
+                changed = true;
                 var newResized = new Dictionary<int, string>(resized);
                 newResized.Remove(1260);
                 newResized[1280] = $"resized/1280/{it.StoredName}";
                 items[i] = it with { Resized = newResized };
             }
-            return items;
+            return changed;
         }, ct);
     }
     finally
@@ -379,10 +376,10 @@ async Task PruneExpiredAsync(CancellationToken ct)
 
     // 1) Prune upload history
     List<UploadHistoryItem> removedUploads = new();
-    await historyStore.UpdateAsync(items =>
+    await historyStore.UpdateIfChangedAsync(items =>
     {
         removedUploads = items.Where(x => x.CreatedAt < cutoff).ToList();
-        return items.Where(x => x.CreatedAt >= cutoff).ToList();
+        return items.RemoveAll(x => x.CreatedAt < cutoff) > 0;
     }, ct);
 
     foreach (var it in removedUploads)
@@ -392,26 +389,15 @@ async Task PruneExpiredAsync(CancellationToken ct)
 
     // 2) Prune composites (Split/Split3 outputs)
     List<CompositeHistoryItem> removedComposites = new();
-    await compositesStore.UpdateAsync(items =>
+    await compositesStore.UpdateIfChangedAsync(items =>
     {
         removedComposites = items.Where(x => x.CreatedAt < cutoff).ToList();
-        return items.Where(x => x.CreatedAt >= cutoff).ToList();
+        return items.RemoveAll(x => x.CreatedAt < cutoff) > 0;
     }, ct);
 
     foreach (var it in removedComposites)
     {
-        try
-        {
-            var abs = GetCompositeAbsolutePath(it);
-            if (!string.IsNullOrWhiteSpace(abs))
-            {
-                TryDeleteFile(abs);
-            }
-        }
-        catch
-        {
-            // ignore
-        }
+        DeleteCompositeFiles(it);
     }
 }
 
@@ -471,7 +457,8 @@ app.UseStaticFiles(new StaticFileOptions
 });
 app.UseStaticFiles(new StaticFileOptions
 {
-    FileProvider = new PhysicalFileProvider(uploadOriginalDir),
+    // Older rows may only have a working copy until the first crop.
+    FileProvider = new CompositeFileProvider(new PhysicalFileProvider(uploadOriginalDir), new PhysicalFileProvider(uploadDir)),
     RequestPath = "/upload-original",
     OnPrepareResponse = ctx =>
     {
@@ -484,6 +471,8 @@ app.UseStaticFiles(new StaticFileOptions
 {
     FileProvider = new PhysicalFileProvider(videoDir),
     RequestPath = "/video",
+    ContentTypeProvider = new FileExtensionContentTypeProvider(
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [".mp4"] = "video/mp4" }),
     OnPrepareResponse = ctx =>
     {
         ctx.Context.Response.Headers["Cache-Control"] = "no-store";
@@ -633,7 +622,7 @@ app.MapGet("/health/ready", async Task<IResult> (CancellationToken ct) =>
     }
     catch { failures.Add("json-store"); }
     if (!File.Exists(oknoFixOverlayPath)) failures.Add("oknofix-template");
-    if (!HasCommand("ffmpeg") || !HasCommand("ffprobe")) failures.Add("ffmpeg");
+    if (!MediaTools.HasCommand("ffmpeg") || !MediaTools.HasCommand("ffprobe")) failures.Add("ffmpeg");
     return HealthEndpoints.CreateReadyResult(failures);
 });
 
@@ -696,19 +685,7 @@ app.MapPost("/delete-composite", async Task<IResult> (CompositeDeleteRequest req
         .Where(x => !string.Equals(x.RelativePath.Replace('\\', '/'), toRemove.RelativePath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
         .ToList(), ct);
 
-    try
-    {
-        var abs = GetCompositeAbsolutePath(toRemove);
-        if (!string.IsNullOrWhiteSpace(abs))
-        {
-            TryDeleteFile(abs);
-        }
-    }
-    catch
-    {
-        // игнорируем ошибки удаления файла на диске
-    }
-
+    DeleteCompositeFiles(toRemove);
     return Results.Ok(new { ok = true, relativePath = toRemove.RelativePath });
 })
 .DisableAntiforgery()
@@ -716,6 +693,26 @@ app.MapPost("/delete-composite", async Task<IResult> (CompositeDeleteRequest req
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
+
+// Crop, resize и удаление меняют несколько файлов одной записи. Число блокировок не растёт с историей.
+var imageWriteGates = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+async ValueTask<object?> SerializeImageWriteAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+{
+    var name = context.Arguments[0] switch
+    {
+        CropRequest crop => crop.StoredName,
+        ResizeRequest resize => resize.StoredName,
+        DeleteRequest delete => delete.StoredName,
+        string id => id,
+        _ => null
+    };
+    if (string.IsNullOrEmpty(name)) return await next(context);
+    var index = (uint)StringComparer.OrdinalIgnoreCase.GetHashCode(name) % (uint)imageWriteGates.Length;
+    var gate = imageWriteGates[index];
+    await gate.WaitAsync(context.HttpContext.RequestAborted);
+    try { return await next(context); }
+    finally { gate.Release(); }
+}
 
 app.MapPost("/delete", async Task<IResult> (DeleteRequest req, CancellationToken ct) =>
 {
@@ -739,15 +736,23 @@ app.MapPost("/delete", async Task<IResult> (DeleteRequest req, CancellationToken
     }
 
     // Delete all related files
-    await DeleteAllFilesForStoredNameAsync(storedName, ct);
+    await DeleteAllFilesForStoredNameAsync(storedName, CancellationToken.None);
 
     return Results.Ok(new { ok = true, storedName });
 })
+.AddEndpointFilter(SerializeImageWriteAsync)
 .DisableAntiforgery()
 .Accepts<DeleteRequest>("application/json")
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
+
+IResult HeifUnavailable(Exception error)
+{
+    app.Logger.LogError(error, "Unable to load the native HEIF decoder");
+    return Results.Json(new { code = "heif_unavailable", error = "AVIF/HEIC decoder unavailable" },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+}
 
 // --- Upload endpoint ---
 // RU: Принимает multipart/form-data, сохраняет оригиналы и миниатюры, пишет запись в history.json.
@@ -777,109 +782,75 @@ app.MapPost("/upload", async Task<IResult> (HttpRequest request, ImagePipelineSe
         return Results.BadRequest(new { error = "too many files (max 15)" });
     }
 
-    async Task<object> SaveOneAsync(IFormFile file)
+    if (files.Any(f => f.Length <= 0 || f.Length > MaxUploadBytes))
     {
-        if (file.Length <= 0)
-        {
-            throw new InvalidOperationException("file is empty");
-        }
-
-        if (file.Length > MaxUploadBytes)
-        {
-            throw new InvalidOperationException($"file is too large (max {MaxUploadBytes} bytes)");
-        }
-
-        var storedName = $"{Guid.NewGuid():N}.jpg";
-        var originalAbsolutePath = Path.Combine(uploadDir, storedName);
-        var uploadExt = SanitizeExtension(Path.GetExtension(file.FileName));
-        if (string.IsNullOrWhiteSpace(uploadExt))
-        {
-            uploadExt = ".upload";
-        }
-        var tempPath = Path.Combine(uploadDir, $"{Guid.NewGuid():N}{uploadExt}");
-
-        await using (var stream = File.Create(tempPath))
-        {
-            await file.CopyToAsync(stream, ct);
-        }
-
-        ImageIdentification imageInfo;
-        try
-        {
-            imageInfo = await imagePipeline.IdentifyAndValidateAsync(tempPath, ImageValidationLimits.Default, ct);
-        }
-        catch (InvalidDataException)
-        {
-            TryDeleteFile(tempPath);
-            throw new InvalidOperationException("file is not a supported image or exceeds image limits");
-        }
-
-        await imagePipeline.ConvertToJpegSrgbAsync(tempPath, originalAbsolutePath, ct);
-        TryDeleteFile(tempPath);
-
-        // Сохраняем неизменённую копию для crop (чтобы каждый раз резать заново исходник)
-        var originalCopyAbsolutePath = Path.Combine(uploadOriginalDir, storedName);
-        if (!File.Exists(originalCopyAbsolutePath))
-        {
-            File.Copy(originalAbsolutePath, originalCopyAbsolutePath);
-        }
-
-        var previewAbsolutePath = Path.Combine(previewDir, storedName);
-        var previewRelativePath = $"preview/{storedName}";
-        await CreatePreviewImageAsync(originalAbsolutePath, previewAbsolutePath, PreviewWidthPx, imagePipeline, ct);
-
-        var entry = new UploadHistoryItem(
-            StoredName: storedName,
-            OriginalName: file.FileName,
-            CreatedAt: DateTimeOffset.UtcNow,
-            Size: new FileInfo(originalAbsolutePath).Length,
-            OriginalRelativePath: $"upload/{storedName}",
-            PreviewRelativePath: previewRelativePath,
-            ImageWidth: imageInfo.Width > 0 ? imageInfo.Width : null,
-            ImageHeight: imageInfo.Height > 0 ? imageInfo.Height : null,
-            Resized: new Dictionary<int, string>(),
-            IsCropped: false
-        );
-
-        await AppendHistoryAsync(historyStore, entry, ct);
-
-        return new
-        {
-            originalName = entry.OriginalName,
-            storedName = entry.StoredName,
-            createdAt = entry.CreatedAt,
-            size = entry.Size,
-            originalRelativePath = entry.OriginalRelativePath,
-            previewRelativePath = entry.PreviewRelativePath,
-            imageWidth = entry.ImageWidth,
-            imageHeight = entry.ImageHeight,
-            resized = entry.Resized
-        };
+        return Results.BadRequest(new { error = $"empty or oversized file (max {MaxUploadBytes} bytes)" });
     }
 
+    var results = new List<UploadHistoryItem>(files.Count);
+    var outputs = new List<string>();
     try
     {
-        var results = new List<object>(files.Count);
-        foreach (var f in files)
+        foreach (var file in files)
         {
-            results.Add(await SaveOneAsync(f));
+            var storedName = $"{Guid.NewGuid():N}.jpg";
+            var original = Path.Combine(uploadDir, storedName);
+            var source = Path.Combine(uploadOriginalDir, storedName);
+            var preview = Path.Combine(previewDir, storedName);
+            var temp = Path.Combine(dataDir, $"{Guid.NewGuid():N}.upload.image");
+            Size size;
+            try
+            {
+                await using (var stream = File.Create(temp))
+                {
+                    await file.CopyToAsync(stream, ct);
+                }
+                outputs.AddRange([original, source, preview]);
+                size = await imagePipeline.ConvertToJpegSrgbAsync(temp, original, ct);
+            }
+            finally
+            {
+                TryDeleteFile(temp);
+            }
+
+            File.Copy(original, source);
+            await CreatePreviewImageAsync(original, preview, PreviewWidthPx, imagePipeline, ct);
+            results.Add(new UploadHistoryItem(
+                storedName, Path.GetFileName(file.FileName), DateTimeOffset.UtcNow, new FileInfo(original).Length,
+                $"upload/{storedName}", $"preview/{storedName}", size.Width, size.Height, new(), false));
         }
 
+        // Одна запись в историю на всю пачку. До публикации файлы принадлежат запросу.
+        await historyStore.UpdateAsync(items =>
+        {
+            items.AddRange(results);
+            return items;
+        }, ct);
+        outputs.Clear();
         return Results.Ok(results);
     }
-    catch (Exception ex)
+    catch (Exception ex) when (HeifImageDecoder.IsUnavailable(ex))
     {
-        return Results.BadRequest(new { error = ex.Message });
+        return HeifUnavailable(ex);
+    }
+    catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException or InvalidDataException or NotSupportedException)
+    {
+        return Results.BadRequest(new { code = "invalid_image", error = "unsupported image or image limits exceeded" });
+    }
+    finally
+    {
+        foreach (var path in outputs) TryDeleteFile(path);
     }
 })
 .DisableAntiforgery()
 .Accepts<IFormFileCollection>("multipart/form-data")
 .RequireRateLimiting("media")
 .Produces(StatusCodes.Status200OK)
+.Produces(StatusCodes.Status503ServiceUnavailable)
 .Produces(StatusCodes.Status400BadRequest);
 
 // --- Video upload endpoint ---
-app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, ILogger<Program> logger, IUploadNormalizeQueue normalizeQueue, CancellationToken ct) =>
+app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, IUploadNormalizeQueue normalizeQueue, CancellationToken ct) =>
 {
     await PruneExpiredAsync(ct);
 
@@ -908,7 +879,7 @@ app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, ILogger<P
         return Results.BadRequest(new { error = "file is too large" });
     }
 
-    if (!HasCommand("ffmpeg") || !HasCommand("ffprobe"))
+    if (!MediaTools.HasCommand("ffmpeg") || !MediaTools.HasCommand("ffprobe"))
     {
         return Results.BadRequest(new { error = "ffmpeg/ffprobe not found on server" });
     }
@@ -921,7 +892,7 @@ app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, ILogger<P
 
     // Upload first, then normalize in background with pollable progress.
     var uploadTempName = $"{Guid.NewGuid():N}.upload{uploadExt}";
-    var uploadTempPath = Path.Combine(videoDir, uploadTempName);
+    var uploadTempPath = Path.Combine(dataDir, uploadTempName);
     var storedName = $"{Guid.NewGuid():N}.mp4";
     var absolutePath = Path.Combine(videoDir, storedName);
     try
@@ -930,7 +901,7 @@ app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, ILogger<P
         {
             await file.CopyToAsync(stream, ct);
         }
-        var duration = await TryGetVideoDurationSecondsAsync(uploadTempPath, ct, logger);
+        var duration = await MediaTools.GetDurationAsync(uploadTempPath, ct);
         var normalizeJob = normalizeQueue.Enqueue(file.FileName, uploadTempPath, storedName, absolutePath, duration);
         if (normalizeJob is null)
         {
@@ -938,16 +909,17 @@ app.MapPost("/upload-video", async Task<IResult> (HttpRequest request, ILogger<P
             return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         }
 
-        return Results.Accepted($"/video/upload-jobs/{normalizeJob.JobId}", new
+        return Results.Accepted($"{request.PathBase}/video/upload-jobs/{normalizeJob.JobId}", new
         {
             jobId = normalizeJob.JobId,
             status = normalizeJob.Status,
             createdAt = normalizeJob.CreatedAtUtc
         });
     }
-    finally
+    catch
     {
-        // The hosted queue owns job retention and cleanup.
+        TryDeleteFile(uploadTempPath);
+        throw;
     }
 })
 .DisableAntiforgery()
@@ -985,7 +957,7 @@ app.MapGet("/video-overlay-templates", async Task<IResult> (CancellationToken ct
 })
 .Produces(StatusCodes.Status200OK);
 
-app.MapPost("/upload-video-overlay-template", async Task<IResult> (HttpRequest request, CancellationToken ct) =>
+app.MapPost("/upload-video-overlay-template", async Task<IResult> (HttpRequest request, ImagePipelineService imagePipeline, CancellationToken ct) =>
 {
     IFormCollection form;
     try
@@ -1008,36 +980,60 @@ app.MapPost("/upload-video-overlay-template", async Task<IResult> (HttpRequest r
         return Results.BadRequest(new { error = "file is too large" });
     }
 
-    var ext = SanitizeExtension(Path.GetExtension(file.FileName));
-    var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".webp", ".jpg", ".jpeg" };
-    if (string.IsNullOrWhiteSpace(ext) || !allowed.Contains(ext))
+    var ext = SanitizeExtension(Path.GetExtension(file.FileName)).ToLowerInvariant();
+    var convert = HeifImageDecoder.IsExtension(ext);
+    if (!convert && ext is not (".png" or ".webp" or ".jpg" or ".jpeg"))
     {
-        return Results.BadRequest(new { error = "supported formats: .png, .webp, .jpg, .jpeg" });
+        return Results.BadRequest(new { code = "invalid_image", error = "supported formats: PNG, WebP, JPEG, AVIF, HEIC, HEIF" });
     }
 
-    var storedName = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}{ext}";
+    var storedName = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}{(convert ? ".png" : ext)}";
     var absolutePath = Path.Combine(videoOverlayDir, storedName);
-    await using (var stream = File.Create(absolutePath))
-    {
-        await file.CopyToAsync(stream, ct);
-    }
-
-    var names = await overlayNamesStore.ReadAsync(ct);
+    var temp = Path.Combine(dataDir, $"{Guid.NewGuid():N}.upload{ext}");
     var baseDisplayName = Path.GetFileNameWithoutExtension(file.FileName);
-    names[storedName] = string.IsNullOrWhiteSpace(baseDisplayName) ? Path.GetFileNameWithoutExtension(storedName) : baseDisplayName.Trim();
-    await overlayNamesStore.UpdateAsync(current =>
+    var displayName = string.IsNullOrWhiteSpace(baseDisplayName) ? Path.GetFileNameWithoutExtension(storedName) : baseDisplayName.Trim();
+    try
     {
-        current[storedName] = names[storedName];
-        return current;
-    }, ct);
+        await using (var stream = File.Create(temp))
+        {
+            await file.CopyToAsync(stream, ct);
+        }
+        await imagePipeline.PrepareOverlayAsync(temp, ext, ct);
+        File.Move(temp, absolutePath);
+        try
+        {
+            await overlayNamesStore.UpdateAsync(current =>
+            {
+                current[storedName] = displayName;
+                return current;
+            }, ct);
+        }
+        catch
+        {
+            TryDeleteFile(absolutePath);
+            throw;
+        }
+    }
+    catch (Exception ex) when (HeifImageDecoder.IsUnavailable(ex))
+    {
+        return HeifUnavailable(ex);
+    }
+    catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException or InvalidDataException or NotSupportedException)
+    {
+        return Results.BadRequest(new { code = "invalid_image", error = "invalid overlay image" });
+    }
+    finally
+    {
+        TryDeleteFile(temp);
+    }
 
     return Results.Ok(new
     {
         fileName = storedName,
-        displayName = names[storedName],
+        displayName,
         relativePath = $"video-overlays/{storedName}",
         originalName = file.FileName,
-        size = file.Length,
+        size = new FileInfo(absolutePath).Length,
         createdAt = DateTimeOffset.UtcNow
     });
 })
@@ -1045,6 +1041,7 @@ app.MapPost("/upload-video-overlay-template", async Task<IResult> (HttpRequest r
 .Accepts<IFormFile>("multipart/form-data")
 .RequireRateLimiting("media")
 .Produces(StatusCodes.Status200OK)
+.Produces(StatusCodes.Status503ServiceUnavailable)
 .Produces(StatusCodes.Status400BadRequest);
 
 app.MapPost("/video-overlay-templates/{fileName}/rename", async Task<IResult> (string fileName, OverlayRenameRequest req, CancellationToken ct) =>
@@ -1098,7 +1095,7 @@ app.MapPost("/video-overlay-templates/{fileName}/rename", async Task<IResult> (s
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
 
-app.MapDelete("/video-overlay-templates/{fileName}", async Task<IResult> (string fileName, CancellationToken ct) =>
+app.MapDelete("/video-overlay-templates/{fileName}", async Task<IResult> (string fileName, IFfmpegJobQueue queue, CancellationToken ct) =>
 {
     var safeFileName = Path.GetFileName(fileName);
     if (!string.Equals(safeFileName, fileName, StringComparison.Ordinal))
@@ -1114,18 +1111,17 @@ app.MapDelete("/video-overlay-templates/{fileName}", async Task<IResult> (string
     }
 
     var absolutePath = Path.Combine(videoOverlayDir, safeFileName);
-    if (!File.Exists(absolutePath))
+    lock (MediaTools.VideoFileGate)
     {
-        return Results.NotFound(new { error = "overlay not found" });
-    }
-
-    try
-    {
-        File.Delete(absolutePath);
-    }
-    catch (Exception ex)
-    {
-        return Results.BadRequest(new { error = $"failed to delete overlay: {ex.Message}" });
+        if (!File.Exists(absolutePath))
+            return Results.NotFound(new { error = "overlay not found" });
+        if (queue.IsPathInUse(absolutePath))
+            return Results.Conflict(new { code = "video_in_use", error = "overlay is in use" });
+        try { File.Delete(absolutePath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Results.Conflict(new { code = "video_file_locked", error = "overlay is locked" });
+        }
     }
 
     await overlayNamesStore.UpdateAsync(names =>
@@ -1139,6 +1135,7 @@ app.MapDelete("/video-overlay-templates/{fileName}", async Task<IResult> (string
 .DisableAntiforgery()
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
+.Produces(StatusCodes.Status409Conflict)
 .Produces(StatusCodes.Status404NotFound);
 
 // --- Image edit endpoints ---
@@ -1187,6 +1184,7 @@ app.MapGet("/images", async Task<IResult> (CancellationToken ct) =>
 
 app.MapPost("/images/{id}/render", async Task<IResult> (string id, ImageEditParams req, ImagePipelineService imagePipeline, CancellationToken ct) =>
 {
+    if (!req.HasValidSliderValues()) return Results.BadRequest(new { error = "invalid adjustment value" });
     await PruneExpiredAsync(ct);
     var sourceInfo = await ResolveImageEditSourceAsync(id, ct);
     if (sourceInfo is null)
@@ -1199,7 +1197,7 @@ app.MapPost("/images/{id}/render", async Task<IResult> (string id, ImageEditPara
     var relPath = $"edits-preview/{fileName}";
 
     var resolved = sourceInfo.Value;
-    var image = await imagePipeline.LoadImageAsync(resolved.AbsolutePath, ct);
+    using var image = await imagePipeline.LoadImageAsync(resolved.AbsolutePath, ct);
     imagePipeline.ApplyAdjustments(image, EnsureEditParams(req));
     await imagePipeline.SaveCanonicalJpegAtomicAsync(image, outAbsolutePath, resolved.AbsolutePath, ct);
 
@@ -1209,10 +1207,12 @@ app.MapPost("/images/{id}/render", async Task<IResult> (string id, ImageEditPara
 .Accepts<ImageEditParams>("application/json")
 .RequireRateLimiting("media-interactive")
 .Produces(StatusCodes.Status200OK)
+.Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
 
 app.MapPost("/images/{id}/save-edit", async Task<IResult> (string id, ImageEditParams req, ImagePipelineService imagePipeline, CancellationToken ct) =>
 {
+    if (!req.HasValidSliderValues()) return Results.BadRequest(new { error = "invalid adjustment value" });
     await PruneExpiredAsync(ct);
     var sourceInfo = await ResolveImageEditSourceAsync(id, ct);
     if (sourceInfo is null)
@@ -1220,31 +1220,17 @@ app.MapPost("/images/{id}/save-edit", async Task<IResult> (string id, ImageEditP
         return Results.NotFound(new { error = "image not found" });
     }
 
-    var createdAt = DateTimeOffset.UtcNow;
-    var fileName = $"{createdAt:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.jpg";
-    var outAbsolutePath = Path.Combine(editsDir, fileName);
-    var relPath = $"edits/{fileName}";
-    var previewPath = Path.Combine(editsPreviewDir, fileName);
-    var previewRelativePath = $"edits-preview/{fileName}";
-
     var resolved = sourceInfo.Value;
-    var image = await imagePipeline.LoadImageAsync(resolved.AbsolutePath, ct);
+    using var image = await imagePipeline.LoadImageAsync(resolved.AbsolutePath, ct);
     var normalized = EnsureEditParams(req);
     imagePipeline.ApplyAdjustments(image, normalized);
-    await imagePipeline.SaveCanonicalJpegAtomicAsync(image, outAbsolutePath, resolved.AbsolutePath, ct);
-    await CreatePreviewImageAsync(outAbsolutePath, previewPath, PreviewWidthPx, imagePipeline, ct);
-
-    await AppendCompositeAsync(
-        compositesStore,
-        new CompositeHistoryItem("edit", createdAt, relPath, resolved.Sources, previewRelativePath, normalized),
-        ct);
-
-    return Results.Ok(new { ok = true, kind = "edit", createdAt, relativePath = relPath, previewRelativePath });
+    return await SaveCompositeAsync(image, "edit", resolved.Sources, imagePipeline, ct, normalized);
 })
 .DisableAntiforgery()
 .Accepts<ImageEditParams>("application/json")
 .RequireRateLimiting("media-interactive")
 .Produces(StatusCodes.Status200OK)
+.Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
 
 app.MapDelete("/images/{id}", async Task<IResult> (string id, CancellationToken ct) =>
@@ -1257,21 +1243,27 @@ app.MapDelete("/images/{id}", async Task<IResult> (string id, CancellationToken 
         var removed = await RemoveHistoryEntryAsync(historyStore, storedName, ct);
         if (removed)
         {
-            await DeleteAllFilesForStoredNameAsync(storedName, ct);
+            await DeleteAllFilesForStoredNameAsync(storedName, CancellationToken.None);
             return Results.Ok(new { ok = true });
         }
     }
 
-    var removedComposite = await RemoveCompositeByFileNameAsync(compositesStore, storedName, ct);
-    if (removedComposite)
+    CompositeHistoryItem? edit = null;
+    await compositesStore.UpdateIfChangedAsync(items =>
     {
-        TryDeleteFile(Path.Combine(editsDir, storedName));
-        TryDeleteFile(Path.Combine(editsPreviewDir, storedName));
+        edit = items.FirstOrDefault(x => string.Equals(x.Kind, "edit", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Path.GetFileName(x.RelativePath), id, StringComparison.Ordinal));
+        return edit is not null && items.Remove(edit);
+    }, ct);
+    if (edit is not null)
+    {
+        DeleteCompositeFiles(edit);
         return Results.Ok(new { ok = true });
     }
 
     return Results.NotFound(new { error = "image not found" });
 })
+.AddEndpointFilter(SerializeImageWriteAsync)
 .DisableAntiforgery()
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status404NotFound);
@@ -1317,7 +1309,11 @@ app.MapPost("/resize", async Task<IResult> (ResizeRequest req, ImagePipelineServ
         return Results.BadRequest(new { error = "file is not a supported image" });
     }
 
-    // Разрешаем апскейл (пользователи хотят уметь увеличивать даже маленькие изображения)
+    var height = Math.Round(info.Height * (req.Width / (double)info.Width));
+    if (height > ImageValidationLimits.Default.MaxHeight || height * req.Width > ImageValidationLimits.Default.MaxPixels)
+    {
+        return Results.BadRequest(new { error = "resized image exceeds image limits" });
+    }
 
     var outDir = Path.Combine(resizedDir, req.Width.ToString());
     Directory.CreateDirectory(outDir);
@@ -1334,10 +1330,11 @@ app.MapPost("/resize", async Task<IResult> (ResizeRequest req, ImagePipelineServ
 
     // Ресайз
     await CreateResizedImageAsync(originalAbsolutePath, outPath, req.Width, imagePipeline, ct);
-    await UpsertResizedInHistoryAsync(historyStore, storedName, req.Width, relPath, ct);
+    await UpsertResizedInHistoryAsync(historyStore, storedName, req.Width, relPath, CancellationToken.None);
 
     return Results.Ok(new { width = req.Width, relativePath = relPath });
 })
+.AddEndpointFilter(SerializeImageWriteAsync)
 .DisableAntiforgery()
 .Accepts<ResizeRequest>("application/json")
 .RequireRateLimiting("media")
@@ -1345,284 +1342,68 @@ app.MapPost("/resize", async Task<IResult> (ResizeRequest req, ImagePipelineServ
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound);
 
-// --- Split endpoint ---
-// RU: Склеивает две картинки в один кадр 1280x720 с белой полосой по центру от исходников upload-original/*.
-// EN: Composes two images into a 1280x720 frame with a white divider, always from upload-original/*.
-app.MapPost("/split", async Task<IResult> (SplitRequest req, ImagePipelineService imagePipeline, CancellationToken ct) =>
-{
-    await PruneExpiredAsync(ct);
-
-    if (string.IsNullOrWhiteSpace(req.StoredNameA) || string.IsNullOrWhiteSpace(req.StoredNameB))
-    {
-        return Results.BadRequest(new { error = "storedNameA and storedNameB are required" });
-    }
-
-    // sanitize
-    var storedNameA = Path.GetFileName(req.StoredNameA);
-    var storedNameB = Path.GetFileName(req.StoredNameB);
-    if (!string.Equals(storedNameA, req.StoredNameA, StringComparison.Ordinal)
-        || !string.Equals(storedNameB, req.StoredNameB, StringComparison.Ordinal))
-    {
-        return Results.BadRequest(new { error = "invalid storedName" });
-    }
-
-    // Split всегда использует ИСХОДНИКИ (upload-original/*), чтобы кроп не влиял на исходные материалы.
-    // Для старых записей, где копии может не быть, используем fallback на upload/*.
-    var srcAOrig = Path.Combine(uploadOriginalDir, storedNameA);
-    var srcBOrig = Path.Combine(uploadOriginalDir, storedNameB);
-    var srcAFallback = Path.Combine(uploadDir, storedNameA);
-    var srcBFallback = Path.Combine(uploadDir, storedNameB);
-
-    var srcA = File.Exists(srcAOrig) ? srcAOrig : srcAFallback;
-    var srcB = File.Exists(srcBOrig) ? srcBOrig : srcBFallback;
-    if (!File.Exists(srcA) || !File.Exists(srcB))
-    {
-        return Results.BadRequest(new { error = "original file not found" });
-    }
-
-    var infoA = await TryGetImageInfoAsync(srcA, ct);
-    var infoB = await TryGetImageInfoAsync(srcB, ct);
-    if (infoA.Width <= 0 || infoA.Height <= 0 || infoB.Width <= 0 || infoB.Height <= 0)
-    {
-        return Results.BadRequest(new { error = "file is not a supported image" });
-    }
-
-    const int outW = 1280;
-    const int outH = 720;
-    const int dividerW = 7;
-    var leftW = (outW - dividerW) / 2; // 636
-    var rightW = outW - dividerW - leftW; // 637
-
-    var outFileName = MakeCompositeFileName();
-    var outAbsolutePath = Path.Combine(splitDir, outFileName);
-    var relPath = $"split/{outFileName}";
-
-    try
-    {
-        using var left = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(leftW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-        using var right = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(rightW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-
-        static (int x, int y, int w, int h) MapRect(SplitViewRect r, int outHalfW, int outH)
-        {
-            var vw = r.ViewW <= 0 ? 1 : r.ViewW;
-            var vh = r.ViewH <= 0 ? 1 : r.ViewH;
-
-            // Используем единый коэффициент масштаба, чтобы избежать растяжения по одной оси
-            // из-за мелких расхождений размеров вьюпорта.
-            var sx = outHalfW / vw;
-            var sy = outH / vh;
-            var s = (sx + sy) / 2.0;
-
-            var x = (int)Math.Round(r.X * s);
-            var y = (int)Math.Round(r.Y * s);
-            var w = (int)Math.Round(r.W * s);
-            var h = (int)Math.Round(r.H * s);
-            return (x, y, Math.Max(1, w), Math.Max(1, h));
-        }
-
-        static async Task DrawAsync(Image<SixLabors.ImageSharp.PixelFormats.Rgba32> canvas, string srcPath, SplitViewRect r, int outHalfW, int outH, CancellationToken ct)
-        {
-            var (x, y, w, h) = MapRect(r, outHalfW, outH);
-            await using var input = File.OpenRead(srcPath);
-            using var img = await Image.LoadAsync<SixLabors.ImageSharp.PixelFormats.Rgba32>(input, ct);
-            img.Mutate(p => p.Resize(w, h));
-            canvas.Mutate(p => p.DrawImage(img, new Point(x, y), 1f));
-        }
-
-        await DrawAsync(left, srcA, req.A, leftW, outH, ct);
-        await DrawAsync(right, srcB, req.B, rightW, outH, ct);
-
-        using var output = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(outW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-        output.Mutate(p =>
-        {
-            p.DrawImage(left, new Point(0, 0), 1f);
-            p.DrawImage(right, new Point(leftW + dividerW, 0), 1f);
-        });
-
-        // White divider (7px)
-        var white = new SixLabors.ImageSharp.PixelFormats.Rgba32(255, 255, 255, 255);
-        output.ProcessPixelRows(accessor =>
-        {
-            for (var yy = 0; yy < outH; yy++)
-            {
-                var row = accessor.GetRowSpan(yy);
-                for (var xx = leftW; xx < leftW + dividerW; xx++)
-                {
-                    row[xx] = white;
-                }
-            }
-        });
-
-        await imagePipeline.SaveCanonicalJpegAtomicAsync(output, outAbsolutePath, "split", ct);
-
-        var createdAt = DateTimeOffset.UtcNow;
-        await AppendCompositeAsync(
-            compositesStore,
-            new CompositeHistoryItem("split", createdAt, relPath, new[] { storedNameA, storedNameB }),
-            ct);
-
-        return Results.Ok(new { ok = true, kind = "split", createdAt, relativePath = relPath });
-    }
-    catch (Exception ex)
-    {
-        return Results.BadRequest(new { error = ex.Message });
-    }
-})
+// Split и Split3 используют один и тот же исходник и систему координат каждой панели.
+app.MapPost("/split", (SplitRequest req, ImagePipelineService pipeline, CancellationToken ct) =>
+    CreateSplitAsync([(req.StoredNameA, req.A), (req.StoredNameB, req.B)], pipeline, ct))
 .DisableAntiforgery()
 .Accepts<SplitRequest>("application/json")
 .RequireRateLimiting("media")
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest);
 
-// --- Split3 endpoint ---
-// RU: Склеивает три картинки в один кадр 1280x720 с двумя белыми полосами.
-// EN: Composes three images into a 1280x720 frame with two white dividers.
-app.MapPost("/split3", async Task<IResult> (Split3Request req, ImagePipelineService imagePipeline, CancellationToken ct) =>
-{
-    await PruneExpiredAsync(ct);
-
-    if (string.IsNullOrWhiteSpace(req.StoredNameA)
-        || string.IsNullOrWhiteSpace(req.StoredNameB)
-        || string.IsNullOrWhiteSpace(req.StoredNameC))
-    {
-        return Results.BadRequest(new { error = "storedNameA, storedNameB and storedNameC are required" });
-    }
-
-    // sanitize
-    var storedNameA = Path.GetFileName(req.StoredNameA);
-    var storedNameB = Path.GetFileName(req.StoredNameB);
-    var storedNameC = Path.GetFileName(req.StoredNameC);
-    if (!string.Equals(storedNameA, req.StoredNameA, StringComparison.Ordinal)
-        || !string.Equals(storedNameB, req.StoredNameB, StringComparison.Ordinal)
-        || !string.Equals(storedNameC, req.StoredNameC, StringComparison.Ordinal))
-    {
-        return Results.BadRequest(new { error = "invalid storedName" });
-    }
-
-    // Split3 тоже всегда использует ИСХОДНИКИ (upload-original/*).
-    // Для старых записей fallback на upload/*.
-    var srcAOrig = Path.Combine(uploadOriginalDir, storedNameA);
-    var srcBOrig = Path.Combine(uploadOriginalDir, storedNameB);
-    var srcCOrig = Path.Combine(uploadOriginalDir, storedNameC);
-    var srcAFallback = Path.Combine(uploadDir, storedNameA);
-    var srcBFallback = Path.Combine(uploadDir, storedNameB);
-    var srcCFallback = Path.Combine(uploadDir, storedNameC);
-
-    var srcA = File.Exists(srcAOrig) ? srcAOrig : srcAFallback;
-    var srcB = File.Exists(srcBOrig) ? srcBOrig : srcBFallback;
-    var srcC = File.Exists(srcCOrig) ? srcCOrig : srcCFallback;
-    if (!File.Exists(srcA) || !File.Exists(srcB) || !File.Exists(srcC))
-    {
-        return Results.BadRequest(new { error = "original file not found" });
-    }
-
-    var infoA = await TryGetImageInfoAsync(srcA, ct);
-    var infoB = await TryGetImageInfoAsync(srcB, ct);
-    var infoC = await TryGetImageInfoAsync(srcC, ct);
-    if (infoA.Width <= 0 || infoA.Height <= 0
-        || infoB.Width <= 0 || infoB.Height <= 0
-        || infoC.Width <= 0 || infoC.Height <= 0)
-    {
-        return Results.BadRequest(new { error = "file is not a supported image" });
-    }
-
-    const int outW = 1280;
-    const int outH = 720;
-    const int dividerW = 7;
-    var panelW = (outW - (dividerW * 2)) / 3; // (1280 - 14) / 3 = 422
-
-    var outFileName = MakeCompositeFileName();
-    var outAbsolutePath = Path.Combine(split3Dir, outFileName);
-    var relPath = $"split3/{outFileName}";
-
-    try
-    {
-        using var p1 = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(panelW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-        using var p2 = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(panelW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-        using var p3 = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(panelW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-
-        static (int x, int y, int w, int h) MapRect(SplitViewRect r, int outPanelW, int outH)
-        {
-            var vw = r.ViewW <= 0 ? 1 : r.ViewW;
-            var vh = r.ViewH <= 0 ? 1 : r.ViewH;
-
-            // То же самое для Split3: единый масштаб без растяжения по одной оси.
-            var sx = outPanelW / vw;
-            var sy = outH / vh;
-            var s = (sx + sy) / 2.0;
-
-            var x = (int)Math.Round(r.X * s);
-            var y = (int)Math.Round(r.Y * s);
-            var w = (int)Math.Round(r.W * s);
-            var h = (int)Math.Round(r.H * s);
-            return (x, y, Math.Max(1, w), Math.Max(1, h));
-        }
-
-        static async Task DrawAsync(Image<SixLabors.ImageSharp.PixelFormats.Rgba32> canvas, string srcPath, SplitViewRect r, int outPanelW, int outH, CancellationToken ct)
-        {
-            var (x, y, w, h) = MapRect(r, outPanelW, outH);
-            await using var input = File.OpenRead(srcPath);
-            using var img = await Image.LoadAsync<SixLabors.ImageSharp.PixelFormats.Rgba32>(input, ct);
-            img.Mutate(p => p.Resize(w, h));
-            canvas.Mutate(p => p.DrawImage(img, new Point(x, y), 1f));
-        }
-
-        await DrawAsync(p1, srcA, req.A, panelW, outH, ct);
-        await DrawAsync(p2, srcB, req.B, panelW, outH, ct);
-        await DrawAsync(p3, srcC, req.C, panelW, outH, ct);
-
-        using var output = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(outW, outH, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
-        output.Mutate(p =>
-        {
-            p.DrawImage(p1, new Point(0, 0), 1f);
-            p.DrawImage(p2, new Point(panelW + dividerW, 0), 1f);
-            p.DrawImage(p3, new Point((panelW + dividerW) * 2, 0), 1f);
-        });
-
-        // White dividers (2 x 7px)
-        var white = new SixLabors.ImageSharp.PixelFormats.Rgba32(255, 255, 255, 255);
-        var x1 = panelW;
-        var x2 = panelW + dividerW + panelW;
-        output.ProcessPixelRows(accessor =>
-        {
-            for (var yy = 0; yy < outH; yy++)
-            {
-                var row = accessor.GetRowSpan(yy);
-                for (var xx = x1; xx < x1 + dividerW; xx++)
-                {
-                    row[xx] = white;
-                }
-                for (var xx = x2; xx < x2 + dividerW; xx++)
-                {
-                    row[xx] = white;
-                }
-            }
-        });
-
-        await imagePipeline.SaveCanonicalJpegAtomicAsync(output, outAbsolutePath, "split3", ct);
-
-        var createdAt = DateTimeOffset.UtcNow;
-        await AppendCompositeAsync(
-            compositesStore,
-            new CompositeHistoryItem("split3", createdAt, relPath, new[] { storedNameA, storedNameB, storedNameC }),
-            ct);
-
-        return Results.Ok(new { ok = true, kind = "split3", createdAt, relativePath = relPath });
-    }
-    catch (Exception ex)
-    {
-        return Results.BadRequest(new { error = ex.Message });
-    }
-})
+app.MapPost("/split3", (Split3Request req, ImagePipelineService pipeline, CancellationToken ct) =>
+    CreateSplitAsync([(req.StoredNameA, req.A), (req.StoredNameB, req.B), (req.StoredNameC, req.C)], pipeline, ct))
 .DisableAntiforgery()
 .Accepts<Split3Request>("application/json")
 .RequireRateLimiting("media")
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest);
 
+async Task<IResult> CreateSplitAsync(
+    (string Name, SplitViewRect View)[] panels, ImagePipelineService pipeline, CancellationToken ct)
+{
+    await PruneExpiredAsync(ct);
+    const int width = 1280, height = 720, divider = 7;
+    var usable = width - divider * (panels.Length - 1);
+    var left = 0;
+    using var output = new Image<SixLabors.ImageSharp.PixelFormats.Rgb24>(width, height, Color.White);
+    for (var i = 0; i < panels.Length; i++)
+    {
+        var (name, view) = panels[i];
+        if (string.IsNullOrWhiteSpace(name) || Path.GetFileName(name) != name)
+        {
+            return Results.BadRequest(new { error = "invalid storedName" });
+        }
+        // Нечётный остаток ширины получает последняя панель (636 + 7 + 637).
+        var panelWidth = i == panels.Length - 1 ? width - left : usable / panels.Length;
+        if (view?.MapToPanel(panelWidth, height) is not { } target)
+        {
+            return Results.BadRequest(new { error = "invalid panel geometry" });
+        }
+
+        var source = Path.Combine(uploadOriginalDir, name);
+        if (!File.Exists(source)) source = Path.Combine(uploadDir, name);
+        if (!File.Exists(source)) return Results.BadRequest(new { error = "original file not found" });
+
+        using var img = await Image.LoadAsync<SixLabors.ImageSharp.PixelFormats.Rgb24>(source, ct);
+        // Ограничиваем буфер размером панели, даже если пользователь сильно приблизил фото.
+        img.Mutate(p => p.Resize(new ResizeOptions
+        {
+            Mode = ResizeMode.Manual,
+            Size = new Size(panelWidth, height),
+            TargetRectangle = target,
+            PadColor = Color.Black
+        }));
+        output.Mutate(p => p.DrawImage(img, new Point(left, 0), 1f));
+        left += panelWidth + divider;
+    }
+
+    var kind = panels.Length == 2 ? "split" : "split3";
+    return await SaveCompositeAsync(output, kind, panels.Select(p => p.Name).ToArray(), pipeline, ct);
+}
+
 // --- Crop endpoint ---
-// RU: Кадрирует изображение по координатам из UI, пересоздаёт preview и сбрасывает все ресайзы/сплиты.
-// EN: Crops an image using UI coordinates, regenerates preview and invalidates resized/split outputs.
+// Поворот и рамка применяются к неизменяемому исходнику. Перестраиваем только производные размеры и превью.
 app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService imagePipeline, CancellationToken ct) =>
 {
     await PruneExpiredAsync(ct);
@@ -1643,6 +1424,11 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
         return Results.BadRequest(new { error = "invalid crop size" });
     }
 
+    if (req.RotateDeg is not (0 or 90 or 180 or 270))
+    {
+        return Results.BadRequest(new { error = "rotateDeg must be 0, 90, 180 or 270" });
+    }
+
     var outAbsolutePath = Path.Combine(uploadDir, storedName);
     if (!File.Exists(outAbsolutePath))
     {
@@ -1657,18 +1443,16 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
         try
         {
             // This preserves the pre-crop state for legacy items.
-            File.Copy(outAbsolutePath, sourceAbsolutePath);
+            CopyImageAtomic(outAbsolutePath, sourceAbsolutePath, overwrite: false);
         }
-        catch
+        catch (IOException) when (File.Exists(sourceAbsolutePath))
         {
-            // ignore (we'll fallback)
+            // A concurrent request already preserved the original.
         }
-    }
-
-    if (!File.Exists(sourceAbsolutePath))
-    {
-        // Fallback (если копию не удалось создать или storage read-only)
-        sourceAbsolutePath = outAbsolutePath;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Results.Problem("Unable to preserve original image.", statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     // Загружаем изображение
@@ -1680,6 +1464,12 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
 
     using (image)
     {
+        // Координаты рамки относятся к повёрнутому изображению в окне Crop.
+        if (req.RotateDeg != 0)
+        {
+            image.Mutate(ctx => ctx.Rotate(req.RotateDeg));
+        }
+
         var imgW = image.Width;
         var imgH = image.Height;
         if (imgW <= 0 || imgH <= 0)
@@ -1693,18 +1483,14 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
         var w = Math.Clamp(req.Width, 1, imgW - x);
         var h = Math.Clamp(req.Height, 1, imgH - y);
 
-        // Переклэмпим после расчёта
-        if (x + w > imgW) w = imgW - x;
-        if (y + h > imgH) h = imgH - y;
-
         image.Mutate(ctx => ctx.Crop(new Rectangle(x, y, w, h)));
 
         // Сохраняем результат в upload/<storedName> (атомарно)
         await imagePipeline.SaveCanonicalJpegAtomicAsync(image, outAbsolutePath, "crop", ct);
 
-        // Пересоздаём preview
+        // После замены JPEG доводим публикацию до конца даже при закрытии вкладки.
         var previewAbsolutePath = Path.Combine(previewDir, storedName);
-        await CreatePreviewImageAsync(outAbsolutePath, previewAbsolutePath, PreviewWidthPx, imagePipeline, ct);
+        await CreatePreviewImageAsync(outAbsolutePath, previewAbsolutePath, PreviewWidthPx, imagePipeline, CancellationToken.None);
 
         // Удаляем все ресайзы, т.к. они больше не соответствуют новому оригиналу
         foreach (var rw in resizeWidths)
@@ -1712,13 +1498,8 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
             TryDeleteFile(Path.Combine(resizedDir, rw.ToString(), storedName));
         }
 
-        // Удаляем старые split/split3 + composites, созданные из этого изображения.
-        TryDeleteFile(Path.Combine(splitDir, GetSplitFileName(storedName)));
-        TryDeleteFile(Path.Combine(split3Dir, GetSplit3FileName(storedName)));
-        await DeleteCompositesForStoredNameAsync(storedName, ct);
-
         // Обновляем историю: размеры и сброс resized
-        await UpdateHistoryAfterCropAsync(historyStore, storedName, w, h, ct);
+        await UpdateHistoryAfterCropAsync(historyStore, storedName, w, h, new FileInfo(outAbsolutePath).Length, CancellationToken.None);
 
         return Results.Ok(new
         {
@@ -1732,6 +1513,7 @@ app.MapPost("/crop", async Task<IResult> (CropRequest req, ImagePipelineService 
         });
     }
 })
+.AddEndpointFilter(SerializeImageWriteAsync)
 .DisableAntiforgery()
 .Accepts<CropRequest>("application/json")
 .RequireRateLimiting("media")
@@ -1794,8 +1576,8 @@ app.MapPost("/oknofix", async Task<IResult> (WindowCropRequest req, ImagePipelin
         if (x >= imgW) x = imgW - 1;
         if (y >= imgH) y = imgH - 1;
 
-        if (x + w > imgW) w = imgW - x;
-        if (y + h > imgH) h = imgH - y;
+        if (w > imgW - x) w = imgW - x;
+        if (h > imgH - y) h = imgH - y;
 
         if (w <= 0 || h <= 0)
         {
@@ -1805,22 +1587,11 @@ app.MapPost("/oknofix", async Task<IResult> (WindowCropRequest req, ImagePipelin
         using var cropped = src.Clone(ctx => ctx.Crop(new Rectangle(x, y, w, h)));
 
         // 2) Готовим полотно под PNG-шаблон.
-        SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>? baseOverlay = null;
-        int outW;
-        int outH;
-
-        if (File.Exists(oknoFixOverlayPath))
-        {
-            baseOverlay = await Image.LoadAsync<SixLabors.ImageSharp.PixelFormats.Rgba32>(oknoFixOverlayPath, ct);
-            outW = baseOverlay.Width;
-            outH = baseOverlay.Height;
-        }
-        else
-        {
-            // Fallback: если PNG исчез — рендерим простую карточку 1920x1080.
-            outW = 1920;
-            outH = 1080;
-        }
+        using var baseOverlay = File.Exists(oknoFixOverlayPath)
+            ? await Image.LoadAsync<SixLabors.ImageSharp.PixelFormats.Rgba32>(oknoFixOverlayPath, ct)
+            : null;
+        var outW = baseOverlay?.Width ?? 1920;
+        var outH = baseOverlay?.Height ?? 1080;
 
         // Область, в которую должен вписаться кадр внутри шаблона — внутреннее окно PNG.
         // Координаты окна заданы в пикселях для исходного PNG 1920x1080:
@@ -1842,25 +1613,14 @@ app.MapPost("/oknofix", async Task<IResult> (WindowCropRequest req, ImagePipelin
         var winW = windowPxW * k;
         var winH = windowPxH * k;
 
-        // Масштабируем кроп так, чтобы он заполнил окно без искажений.
-        var scaleToHeight = winH / h;
-        var scaleToWidth = winW / w;
-        var scaleCrop = (scaleToHeight + scaleToWidth) / 2.0;
-
-        var targetW = (int)Math.Round(w * scaleCrop);
-        var targetH = (int)Math.Round(h * scaleCrop);
-
-        // Если после округления отличия от окна маленькие — приравниваем к размеру окна.
-        if (Math.Abs(targetW - winW) <= 2 && Math.Abs(targetH - winH) <= 2)
+        // Размер выделения не должен определять размер промежуточного буфера.
+        var targetW = (int)Math.Round(winW);
+        var targetH = (int)Math.Round(winH);
+        cropped.Mutate(p => p.Resize(new ResizeOptions
         {
-            targetW = (int)Math.Round(winW);
-            targetH = (int)Math.Round(winH);
-        }
-
-        if (targetW < 1) targetW = 1;
-        if (targetH < 1) targetH = 1;
-
-        cropped.Mutate(p => p.Resize(targetW, targetH));
+            Mode = ResizeMode.Crop,
+            Size = new Size(targetW, targetH)
+        }));
 
         var bgColor = new SixLabors.ImageSharp.PixelFormats.Rgba32(243, 244, 246, 255);
         using var output = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(outW, outH, bgColor);
@@ -1875,26 +1635,13 @@ app.MapPost("/oknofix", async Task<IResult> (WindowCropRequest req, ImagePipelin
         if (baseOverlay != null)
         {
             output.Mutate(p => p.DrawImage(baseOverlay, new Point(0, 0), 1f));
-            baseOverlay.Dispose();
         }
 
-        var fileName = MakeCompositeFileName();
-        var outAbsolutePath = Path.Combine(oknoFixDir, fileName);
-        var relPath = $"oknofix/{fileName}";
-
-        await imagePipeline.SaveCanonicalJpegAtomicAsync(output, outAbsolutePath, "oknofix", ct);
-
-        var createdAt = DateTimeOffset.UtcNow;
-        await AppendCompositeAsync(
-            compositesStore,
-            new CompositeHistoryItem("oknofix", createdAt, relPath, new[] { storedName }),
-            ct);
-
-        return Results.Ok(new { ok = true, kind = "oknofix", createdAt, relativePath = relPath });
+        return await SaveCompositeAsync(output, "oknofix", [storedName], imagePipeline, ct);
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException)
     {
-        return Results.BadRequest(new { error = ex.Message });
+        return Results.BadRequest(new { error = "invalid image" });
     }
 })
 .DisableAntiforgery()
@@ -1957,8 +1704,8 @@ app.MapPost("/oknoscale", async Task<IResult> (WindowCropRequest req, ImagePipel
         if (x >= imgW) x = imgW - 1;
         if (y >= imgH) y = imgH - 1;
 
-        if (x + w > imgW) w = imgW - x;
-        if (y + h > imgH) h = imgH - y;
+        if (w > imgW - x) w = imgW - x;
+        if (h > imgH - y) h = imgH - y;
 
         if (w <= 0 || h <= 0)
         {
@@ -1974,9 +1721,9 @@ app.MapPost("/oknoscale", async Task<IResult> (WindowCropRequest req, ImagePipel
         var bgColor = new SixLabors.ImageSharp.PixelFormats.Rgba32(243, 244, 246, 255);
         using var output = new Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(outW, outH, bgColor);
 
-        // Максимальный размер центрального окна ~90% от кадра, без искажений.
-        var maxContentW = outW * 0.9;
-        var maxContentH = outH * 0.9;
+        // Как в OknoScale: фиксированная высота 80%, боковые ручки ограничены 95% ширины.
+        var maxContentW = outW * 0.95;
+        var maxContentH = outH * 0.8;
         var scaleToW = maxContentW / w;
         var scaleToH = maxContentH / h;
         var scale = Math.Min(scaleToW, scaleToH);
@@ -2052,24 +1799,11 @@ app.MapPost("/oknoscale", async Task<IResult> (WindowCropRequest req, ImagePipel
             }
         });
 
-        // PNG, чтобы сохранить аккуратные края центрального окна.
-        var createdAt = DateTimeOffset.UtcNow;
-        var fileName = $"{createdAt:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.png";
-        var outAbsolutePath = Path.Combine(oknoScaleDir, fileName);
-        var relPath = $"oknoscale/{fileName}";
-
-        await imagePipeline.SaveCanonicalJpegAtomicAsync(output, outAbsolutePath, "oknoscale", ct);
-
-        await AppendCompositeAsync(
-            compositesStore,
-            new CompositeHistoryItem("oknoscale", createdAt, relPath, new[] { storedName }),
-            ct);
-
-        return Results.Ok(new { ok = true, kind = "oknoscale", createdAt, relativePath = relPath });
+        return await SaveCompositeAsync(output, "oknoscale", [storedName], imagePipeline, ct);
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException)
     {
-        return Results.BadRequest(new { error = ex.Message });
+        return Results.BadRequest(new { error = "invalid image" });
     }
 })
 .DisableAntiforgery()
@@ -2080,14 +1814,27 @@ app.MapPost("/oknoscale", async Task<IResult> (WindowCropRequest req, ImagePipel
 .Produces(StatusCodes.Status404NotFound);
 
 // --- Video processing endpoint ---
-app.MapPost("/video-process", (VideoProcessRequest req, HttpContext http, IFfmpegJobQueue queue) =>
+var videoLibrary = new VideoLibrary(videoHistoryStore, videoDir, videoOutDir, app.Logger);
+await videoLibrary.RecoverInterruptedDeletesAsync();
+
+async Task<IResult> PrepareVideoAsync(VideoProcessRequest req, HttpContext http, IFfmpegJobQueue queue, bool planOnly)
 {
+    if ((req.RotateDeg ?? 0) % 90 != 0 || req.Speed is < 0.25 or > 2 ||
+        req.OutputAspectRatio is < 0.1 or > 10 || req.OutputWidth is < 0 or > 1280 ||
+        req.TargetSizeMb is < 0.1 or > 2048 || req.Segments?.Any(s => s is null) == true)
+    {
+        return Results.BadRequest(new { error = "invalid video settings" });
+    }
+
     var clipByStoredName = new Dictionary<string, VideoProcessClip>(StringComparer.Ordinal);
     if (req.SourceClips is not null)
     {
         foreach (var rawClip in req.SourceClips)
         {
-            if (rawClip is null)
+            if (rawClip is null || rawClip.OffsetX is < 0 or > 1 || rawClip.OffsetY is < 0 or > 1 ||
+                rawClip.Zoom is < 1 or > 8 || (rawClip.RotateDeg ?? 0) % 90 != 0 ||
+                rawClip.Speed is < 0.25 or > 2 || rawClip.AudioTrack is < -1 ||
+                rawClip.Segments?.Any(s => s is null) == true)
             {
                 return Results.BadRequest(new { error = "invalid sourceClips" });
             }
@@ -2202,26 +1949,61 @@ app.MapPost("/video-process", (VideoProcessRequest req, HttpContext http, IFfmpe
         SourceClips = normalizedSourceClips,
         OverlayTemplateRelativePath = overlayRelativePath
     };
-    var enqueue = queue.Enqueue(reqForJob, inputPaths, outPath, correlationId);
+    var history = await videoHistoryStore.ReadAsync(http.RequestAborted);
+    if (history.Any(item => item.AudioTrackCount is null && sourceStoredNames.Contains(item.StoredName)))
+        history = await videoLibrary.ReadAsync(http.RequestAborted);
+    var sources = new List<(double DurationSeconds, int AudioTrackCount)>(sourceStoredNames.Count);
+    foreach (var name in sourceStoredNames)
+    {
+        var source = history.FirstOrDefault(x => x.Kind != "processed" && x.StoredName == name);
+        if (source is null) return Results.NotFound(new { code = "video_not_found", error = "video not found" });
+        sources.Add((source.DurationSeconds, source.AudioTrackCount ?? -1));
+    }
+
+    var plan = queue.Plan(reqForJob, sources);
+    if (planOnly) return Results.Ok(plan);
+    if (!plan.CanExport) return Results.UnprocessableEntity(new { code = plan.Error, plan });
+
+    EnqueueResult enqueue;
+    lock (MediaTools.VideoFileGate)
+    {
+        if (inputPaths.Any(path => !File.Exists(path)) ||
+            (overlayRelativePath is not null && !File.Exists(Path.Combine(videoOverlayDir, Path.GetFileName(overlayRelativePath)))))
+            return Results.NotFound(new { code = "video_not_found", error = "media unavailable" });
+        enqueue = queue.Enqueue(reqForJob, inputPaths, outPath, correlationId);
+    }
     if (!enqueue.Accepted && enqueue.QueueFull)
     {
         return Results.Json(new { error = "Queue is full" }, statusCode: StatusCodes.Status429TooManyRequests);
     }
 
-    return Results.Accepted($"/video/jobs/{enqueue.Job!.JobId}", new
+    return Results.Accepted($"{http.Request.PathBase}/video/jobs/{enqueue.Job!.JobId}", new
     {
         jobId = enqueue.Job!.JobId,
         status = enqueue.Job.Status,
         createdAt = enqueue.Job.CreatedAtUtc,
-        ttlAt = enqueue.Job.TtlAtUtc
+        ttlAt = enqueue.Job.TtlAtUtc,
+        plan
     });
-})
+}
+
+app.MapPost("/video-plan", (VideoProcessRequest req, HttpContext http, IFfmpegJobQueue queue) =>
+    PrepareVideoAsync(req, http, queue, planOnly: true))
+.DisableAntiforgery()
+.RequireRateLimiting("media-interactive")
+.Produces<VideoExportPlan>()
+.Produces(StatusCodes.Status400BadRequest)
+.Produces(StatusCodes.Status404NotFound);
+
+app.MapPost("/video-process", (VideoProcessRequest req, HttpContext http, IFfmpegJobQueue queue) =>
+    PrepareVideoAsync(req, http, queue, planOnly: false))
 .DisableAntiforgery()
 .RequireRateLimiting("media")
 .Accepts<VideoProcessRequest>("application/json")
 .Produces(StatusCodes.Status202Accepted)
 .Produces(StatusCodes.Status400BadRequest)
 .Produces(StatusCodes.Status404NotFound)
+.Produces(StatusCodes.Status422UnprocessableEntity)
 .Produces(StatusCodes.Status429TooManyRequests);
 
 app.MapGet("/video/jobs/{jobId:guid}", (Guid jobId, IFfmpegJobQueue queue) =>
@@ -2240,6 +2022,7 @@ app.MapGet("/video/jobs/{jobId:guid}", (Guid jobId, IFfmpegJobQueue queue) =>
         job.RequestedMode,
         job.ResolvedMode,
         job.RamDecision,
+        job.Plan,
         job.DurationSeconds,
         job.Status,
         job.Progress,
@@ -2306,323 +2089,46 @@ app.MapPost("/video/jobs/{jobId:guid}/cancel", (Guid jobId, IFfmpegJobQueue queu
 app.MapGet("/video-history", async Task<IResult> (CancellationToken ct) =>
 {
     await PruneExpiredAsync(ct);
-    var items = await videoHistoryStore.ReadAsync(ct);
-
-    var knownProcessed = new HashSet<string>(
-        items.Where(x => string.Equals(x.Kind, "processed", StringComparison.OrdinalIgnoreCase))
-             .Select(x => x.StoredName),
-        StringComparer.OrdinalIgnoreCase);
-
-    var discoveredProcessed = new List<VideoHistoryItem>();
-    foreach (var filePath in Directory.EnumerateFiles(videoOutDir, "*.mp4", SearchOption.TopDirectoryOnly))
-    {
-        var fileName = Path.GetFileName(filePath);
-        if (knownProcessed.Contains(fileName))
-        {
-            continue;
-        }
-
-        var info = new FileInfo(filePath);
-        var createdAt = new DateTimeOffset(info.CreationTimeUtc, TimeSpan.Zero);
-        var duration = await TryGetVideoDurationSecondsAsync(filePath, ct);
-
-        discoveredProcessed.Add(new VideoHistoryItem(
-            Kind: "processed",
-            StoredName: fileName,
-            OriginalName: fileName,
-            CreatedAt: createdAt,
-            Size: info.Length,
-            RelativePath: $"video-out/{fileName}",
-            DurationSeconds: duration
-        ));
-    }
-
-    if (discoveredProcessed.Count > 0)
-    {
-        await videoHistoryStore.UpdateAsync(current =>
-        {
-            var known = new HashSet<string>(current.Select(x => x.StoredName), StringComparer.OrdinalIgnoreCase);
-            current.AddRange(discoveredProcessed.Where(x => known.Add(x.StoredName)));
-            return current;
-        }, ct);
-        items = await videoHistoryStore.ReadAsync(ct);
-    }
-
+    var items = await videoLibrary.ReadAsync(ct);
     return Results.Ok(items.OrderByDescending(x => x.CreatedAt));
 })
 .Produces(StatusCodes.Status200OK);
 
-app.MapPost("/delete-video", async Task<IResult> (VideoDeleteRequest req, CancellationToken ct) =>
+// Chromium cannot select a second MP4 audio track via HTMLMediaElement.audioTracks.
+app.MapGet("/video/audio/{storedName}/{track:int}", async Task<IResult> (string storedName, int track, HttpContext http, CancellationToken ct) =>
+{
+    var history = await videoHistoryStore.ReadAsync(ct);
+    var item = history.FirstOrDefault(x => x.Kind == "upload" && x.StoredName == storedName);
+    if (item is null || track < 1 || track >= (item.AudioTrackCount ?? 0)) return Results.NotFound();
+    var path = VideoLibrary.ResolvePath(item, videoDir, videoOutDir);
+    if (path is null || !File.Exists(path)) return Results.NotFound();
+    http.Response.Headers.CacheControl = "private, no-store";
+    return Results.Stream(output => MediaTools.CopyAudioTrackAsync(path, track, output, ct), "audio/mp4");
+})
+.RequireRateLimiting("audio-preview");
+
+app.MapPost("/delete-video", async Task<IResult> (VideoDeleteRequest req, IFfmpegJobQueue queue, IUploadNormalizeQueue uploads, CancellationToken ct) =>
 {
     await PruneExpiredAsync(ct);
-    if (string.IsNullOrWhiteSpace(req.StoredName))
-    {
-        return Results.BadRequest(new { error = "storedName is required" });
-    }
-
-    var storedName = Path.GetFileName(req.StoredName);
-    if (!string.Equals(storedName, req.StoredName, StringComparison.Ordinal))
-    {
-        return Results.BadRequest(new { error = "invalid storedName" });
-    }
-
-    var removed = await RemoveVideoHistoryEntryAsync(videoHistoryStore, storedName, ct);
-    if (removed is null)
-    {
-        return Results.NotFound(new { error = "not found" });
-    }
-
-    DeleteVideoFilesForEntry(removed, videoDir, videoOutDir);
-    return Results.Ok(new { ok = true, storedName });
+    return await videoLibrary.DeleteAsync(req.StoredName, path => queue.IsPathInUse(path) || uploads.IsPathInUse(path), ct);
 })
 .DisableAntiforgery()
 .Accepts<VideoDeleteRequest>("application/json")
 .Produces(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
+.Produces(StatusCodes.Status409Conflict)
+.Produces(StatusCodes.Status503ServiceUnavailable)
 .Produces(StatusCodes.Status404NotFound);
 
 app.Run();
-
-static bool HasCommand(string name)
-{
-    try
-    {
-        var psi = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "which",
-            Arguments = name,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        using var p = System.Diagnostics.Process.Start(psi);
-        if (p is null) return false;
-        p.WaitForExit(2000);
-        return p.ExitCode == 0;
-    }
-    catch
-    {
-        return false;
-    }
-}
-
-static async Task<double> TryGetVideoDurationSecondsAsync(string absolutePath, CancellationToken ct, Microsoft.Extensions.Logging.ILogger? logger = null)
-{
-    if (!HasCommand("ffprobe"))
-    {
-        return 0;
-    }
-
-    var args = new List<string>
-    {
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        absolutePath
-    };
-
-    var result = await RunProcessAsync("ffprobe", args, ct, logger, "ffprobe duration");
-    if (!result.Success || string.IsNullOrWhiteSpace(result.Output))
-    {
-        return 0;
-    }
-
-    if (double.TryParse(result.Output.Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var duration))
-    {
-        return duration;
-    }
-
-    return 0;
-}
-
-static int GetEnvInt(string name, int fallback)
-{
-    var raw = Environment.GetEnvironmentVariable(name);
-    if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw, out var parsed))
-    {
-        return parsed;
-    }
-    return fallback;
-}
-
-static async Task<ProcessResult> RunProcessAsync(
-    string fileName,
-    List<string> args,
-    CancellationToken ct,
-    Microsoft.Extensions.Logging.ILogger? logger = null,
-    string? context = null,
-    Action<int>? exitCodeCallback = null,
-    Action<string>? stderrLineCallback = null)
-{
-    var psi = new System.Diagnostics.ProcessStartInfo
-    {
-        FileName = fileName,
-        RedirectStandardOutput = true,
-        RedirectStandardError = true,
-        UseShellExecute = false,
-        CreateNoWindow = true
-    };
-
-    foreach (var arg in args)
-    {
-        psi.ArgumentList.Add(arg);
-    }
-
-    // Build command string for logging (safely)
-    var argsStr = string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
-    var contextPrefix = !string.IsNullOrEmpty(context) ? $"{context}: " : "";
-
-    logger?.LogInformation("{Context}FFMPEG START: {FileName} {Arguments}", contextPrefix, fileName, argsStr);
-
-    using var process = new System.Diagnostics.Process { StartInfo = psi };
-    var started = process.Start();
-    if (!started)
-    {
-        logger?.LogError("{Context}FFMPEG FAILED: process failed to start", contextPrefix);
-        return new ProcessResult(false, string.Empty, "failed to start process");
-    }
-
-    var outputBuilder = new System.Text.StringBuilder();
-    var errorBuilder = new System.Text.StringBuilder();
-    var lastActivityUtc = DateTimeOffset.UtcNow;
-
-    process.OutputDataReceived += (_, e) =>
-    {
-        if (e.Data is null) return;
-        outputBuilder.AppendLine(e.Data);
-        lastActivityUtc = DateTimeOffset.UtcNow;
-    };
-    process.ErrorDataReceived += (_, e) =>
-    {
-        if (e.Data is null) return;
-        errorBuilder.AppendLine(e.Data);
-        stderrLineCallback?.Invoke(e.Data);
-        lastActivityUtc = DateTimeOffset.UtcNow;
-    };
-    process.BeginOutputReadLine();
-    process.BeginErrorReadLine();
-
-    var timeoutSec = Math.Clamp(GetEnvInt("JMAKA_FFMPEG_TIMEOUT_SEC", 1800), 60, 7200);
-    var idleTimeoutSec = Math.Clamp(GetEnvInt("JMAKA_FFMPEG_IDLE_TIMEOUT_SEC", 120), 15, timeoutSec);
-    var startedAtUtc = DateTimeOffset.UtcNow;
-    var timedOut = false;
-    var stalled = false;
-
-    while (!process.HasExited)
-    {
-        ct.ThrowIfCancellationRequested();
-
-        var now = DateTimeOffset.UtcNow;
-        if ((now - startedAtUtc).TotalSeconds > timeoutSec)
-        {
-            timedOut = true;
-            break;
-        }
-        if ((now - lastActivityUtc).TotalSeconds > idleTimeoutSec)
-        {
-            stalled = true;
-            break;
-        }
-
-        await Task.Delay(500, ct);
-    }
-
-    if (timedOut || stalled)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // ignore kill errors
-        }
-    }
-
-    try
-    {
-        if (!process.HasExited)
-        {
-            await process.WaitForExitAsync(ct);
-        }
-    }
-    catch (OperationCanceledException)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // ignore
-        }
-        throw;
-    }
-
-    var output = outputBuilder.ToString();
-    var error = errorBuilder.ToString();
-
-    if (timedOut)
-    {
-        var msg = $"process timeout after {timeoutSec}s";
-        logger?.LogError("{Context}FFMPEG TIMEOUT: {Message}", contextPrefix, msg);
-        return new ProcessResult(false, output, string.IsNullOrWhiteSpace(error) ? msg : error);
-    }
-    if (stalled)
-    {
-        var msg = $"process stalled: no output for {idleTimeoutSec}s";
-        logger?.LogError("{Context}FFMPEG STALLED: {Message}", contextPrefix, msg);
-        return new ProcessResult(false, output, string.IsNullOrWhiteSpace(error) ? msg : error);
-    }
-
-    // Track exit code via callback (used for FFmpeg OOM detection)
-    exitCodeCallback?.Invoke(process.ExitCode);
-
-    // Detect OOM killer first (exit code 137 = 128 + SIGKILL(9))
-    if (process.ExitCode == 137)
-    {
-        logger?.LogError("{Context}FFMPEG KILLED BY OOM: Process terminated by system OOM killer (exit code 137). Server likely ran out of memory.", contextPrefix);
-        return new ProcessResult(false, output, "Process killed by OOM killer (exit code 137). Server ran out of memory.");
-    }
-
-    var success = process.ExitCode == 0;
-
-    if (success)
-    {
-        logger?.LogDebug("{Context}FFMPEG SUCCESS (exit code 0)", contextPrefix);
-        if (!string.IsNullOrEmpty(output))
-        {
-            logger?.LogDebug("{Context}FFMPEG STDOUT: {Stdout}", contextPrefix, output);
-        }
-    }
-    else
-    {
-        logger?.LogError("{Context}FFMPEG FAILED with exit code {ExitCode}", contextPrefix, process.ExitCode);
-        if (!string.IsNullOrEmpty(error))
-        {
-            logger?.LogError("{Context}FFMPEG STDERR: {Stderr}", contextPrefix, error);
-        }
-        if (!string.IsNullOrEmpty(output))
-        {
-            logger?.LogError("{Context}FFMPEG STDOUT: {Stdout}", contextPrefix, output);
-        }
-    }
-
-    return new ProcessResult(success, output, error);
-}
 
 static async Task<ImageInfo> TryGetImageInfoAsync(string absolutePath, CancellationToken ct)
 {
     try
     {
         await using var input = File.OpenRead(absolutePath);
-        using var image = await Image.LoadAsync(input, ct);
-        return new ImageInfo(image.Width, image.Height);
+        var info = await Image.IdentifyAsync(input, ct);
+        return new ImageInfo(info.Width, info.Height);
     }
     catch
     {
@@ -2656,6 +2162,20 @@ static async Task CreateResizedImageAsync(
     await imagePipeline.SaveCanonicalJpegAtomicAsync(image, outAbsolutePath, originalAbsolutePath, ct);
 }
 
+static void CopyImageAtomic(string source, string destination, bool overwrite)
+{
+    var temp = $"{destination}.{Guid.NewGuid():N}.tmp";
+    try
+    {
+        File.Copy(source, temp);
+        File.Move(temp, destination, overwrite);
+    }
+    finally
+    {
+        TryDeleteFile(temp);
+    }
+}
+
 static async Task CreatePreviewImageAsync(
     string originalAbsolutePath,
     string outAbsolutePath,
@@ -2674,7 +2194,7 @@ static async Task CreatePreviewImageAsync(
     // Не апскейлим: если картинка уже меньше — просто копируем.
     if (targetWidthPx <= 0 || image.Width <= targetWidthPx)
     {
-        File.Copy(originalAbsolutePath, outAbsolutePath, overwrite: true);
+        CopyImageAtomic(originalAbsolutePath, outAbsolutePath, overwrite: true);
         return;
     }
 
@@ -2712,22 +2232,40 @@ static string SanitizeExtension(string? ext)
     return cleaned;
 }
 
-static async Task AppendHistoryAsync(AtomicJsonFileStore<List<UploadHistoryItem>> store, UploadHistoryItem entry, CancellationToken ct)
+async Task<IResult> SaveCompositeAsync(
+    Image image, string kind, string[] sources, ImagePipelineService pipeline,
+    CancellationToken ct, ImageEditParams? editParams = null)
 {
-    await store.UpdateAsync(items =>
+    var fileName = MakeCompositeFileName();
+    var createdAt = DateTimeOffset.UtcNow;
+    var relativePath = $"{(kind == "edit" ? "edits" : kind)}/{fileName}";
+    var previewRelativePath = kind == "edit" ? $"edits-preview/{fileName}" : null;
+    var entry = new CompositeHistoryItem(kind, createdAt, relativePath, sources, previewRelativePath, editParams);
+    var path = GetCompositeAbsolutePath(entry)!;
+    try
     {
-        items.Add(entry);
-        return items;
-    }, ct);
-}
+        await pipeline.SaveCanonicalJpegAtomicAsync(image, path, kind, ct);
+        if (previewRelativePath is not null)
+        {
+            await CreatePreviewImageAsync(path, Path.Combine(editsPreviewDir, fileName), PreviewWidthPx, pipeline, ct);
+        }
+        await compositesStore.UpdateAsync(items =>
+        {
+            items.Add(entry);
+            return items;
+        }, ct);
+    }
+    catch
+    {
+        DeleteCompositeFiles(entry);
+        throw;
+    }
 
-static async Task AppendCompositeAsync(AtomicJsonFileStore<List<CompositeHistoryItem>> store, CompositeHistoryItem entry, CancellationToken ct)
-{
-    await store.UpdateAsync(items =>
+    if (previewRelativePath is not null)
     {
-        items.Add(entry);
-        return items;
-    }, ct);
+        return Results.Ok(new { ok = true, kind, createdAt, relativePath, previewRelativePath });
+    }
+    return Results.Ok(new { ok = true, kind, createdAt, relativePath });
 }
 
 static ImageEditParams EnsureEditParams(ImageEditParams req)
@@ -2746,21 +2284,6 @@ static ImageEditParams EnsureEditParams(ImageEditParams req)
     };
 }
 
-static async Task<bool> RemoveCompositeByFileNameAsync(
-    AtomicJsonFileStore<List<CompositeHistoryItem>> store,
-    string fileName,
-    CancellationToken ct)
-{
-    var removed = false;
-    await store.UpdateAsync(items =>
-    {
-        var updated = items.Where(x => !string.Equals(Path.GetFileName(x.RelativePath), fileName, StringComparison.Ordinal)).ToList();
-        removed = updated.Count != items.Count;
-        return updated;
-    }, ct);
-    return removed;
-}
-
 async Task<(string AbsolutePath, string[] Sources)?> ResolveImageEditSourceAsync(string id, CancellationToken ct)
 {
     var storedName = Path.GetFileName(id);
@@ -2769,16 +2292,16 @@ async Task<(string AbsolutePath, string[] Sources)?> ResolveImageEditSourceAsync
         return null;
     }
 
-    var originalPath = Path.Combine(uploadOriginalDir, storedName);
-    if (File.Exists(originalPath))
-    {
-        return (originalPath, new[] { storedName });
-    }
-
     var uploadPath = Path.Combine(uploadDir, storedName);
     if (File.Exists(uploadPath))
     {
         return (uploadPath, new[] { storedName });
+    }
+
+    var originalPath = Path.Combine(uploadOriginalDir, storedName);
+    if (File.Exists(originalPath))
+    {
+        return (originalPath, new[] { storedName });
     }
 
     var composites = await compositesStore.ReadAsync(ct);
@@ -2795,40 +2318,6 @@ async Task<(string AbsolutePath, string[] Sources)?> ResolveImageEditSourceAsync
     }
 
     return (abs, match.Sources ?? Array.Empty<string>());
-}
-
-static async Task<VideoHistoryItem?> RemoveVideoHistoryEntryAsync(AtomicJsonFileStore<List<VideoHistoryItem>> store, string storedName, CancellationToken ct)
-{
-    VideoHistoryItem? removed = null;
-    await store.UpdateAsync(items =>
-    {
-        var idx = items.FindIndex(x => string.Equals(x.StoredName, storedName, StringComparison.OrdinalIgnoreCase));
-        if (idx >= 0)
-        {
-            removed = items[idx];
-            items.RemoveAt(idx);
-        }
-        return items;
-    }, ct);
-    return removed;
-}
-
-static void DeleteVideoFilesForEntry(VideoHistoryItem entry, string videoDir, string videoOutDir)
-{
-    var safeName = Path.GetFileName(entry.StoredName ?? string.Empty);
-    if (string.IsNullOrWhiteSpace(safeName))
-    {
-        return;
-    }
-
-    // Primary deletion path: derive from kind + storedName to avoid base-path mismatches.
-    if (string.Equals(entry.Kind, "processed", StringComparison.OrdinalIgnoreCase))
-    {
-        TryDeleteFile(Path.Combine(videoOutDir, safeName));
-        return;
-    }
-
-    TryDeleteFile(Path.Combine(videoDir, safeName));
 }
 
 static void TryDeleteFile(string path)
@@ -2891,6 +2380,7 @@ static async Task UpdateHistoryAfterCropAsync(
     string storedName,
     int newWidth,
     int newHeight,
+    long newSize,
     CancellationToken ct)
 {
     await store.UpdateAsync(items =>
@@ -2904,6 +2394,7 @@ static async Task UpdateHistoryAfterCropAsync(
 
             items[i] = items[i] with
             {
+                Size = newSize,
                 ImageWidth = newWidth,
                 ImageHeight = newHeight,
                 PreviewRelativePath = $"preview/{storedName}",
@@ -2919,8 +2410,23 @@ static async Task UpdateHistoryAfterCropAsync(
 record ImageInfo(int Width, int Height);
 record ResizeRequest(string StoredName, int Width);
 record DeleteRequest(string StoredName);
-record CropRequest(string StoredName, int X, int Y, int Width, int Height);
-record SplitViewRect(double X, double Y, double W, double H, double ViewW, double ViewH);
+record CropRequest(string StoredName, int X, int Y, int Width, int Height, int RotateDeg = 0);
+record SplitViewRect(double X, double Y, double W, double H, double ViewW, double ViewH)
+{
+    public Rectangle? MapToPanel(int width, int height)
+    {
+        if (ViewW < 1 || ViewH < 1 || W <= 0 || H <= 0) return null;
+        var scale = (width / ViewW + height / ViewH) / 2;
+        var x = Math.Round(X * scale);
+        var y = Math.Round(Y * scale);
+        var w = Math.Max(1, Math.Round(W * scale));
+        var h = Math.Max(1, Math.Round(H * scale));
+        var limits = ImageValidationLimits.Default;
+        if (!(w <= limits.MaxWidth && h <= limits.MaxHeight && w * h <= limits.MaxPixels
+            && x < width && y < height && x + w > 0 && y + h > 0)) return null;
+        return new Rectangle((int)x, (int)y, (int)w, (int)h);
+    }
+}
 record SplitRequest(
     string StoredNameA,
     string StoredNameB,
@@ -2957,8 +2463,10 @@ record VideoHistoryItem(
     DateTimeOffset CreatedAt,
     long Size,
     string RelativePath,
-    double DurationSeconds
+    double DurationSeconds,
+    int? AudioTrackCount = null
 );
+
 record UploadHistoryItem(
     string StoredName,
     string OriginalName,
@@ -2998,7 +2506,8 @@ public record VideoProcessRequest(
     double? Speed,
     bool? MuteAudio,
     string? EncodingMode,
-    string? OverlayTemplateRelativePath
+    string? OverlayTemplateRelativePath,
+    double? OutputAspectRatio = null
 );
 
 public record VideoProcessSegment(
@@ -3010,15 +2519,22 @@ public record VideoProcessClip(
     string StoredName,
     double? TrimStartSec,
     double? TrimEndSec,
-    VideoProcessSegment[]? Segments
+    VideoProcessSegment[]? Segments,
+    double? OffsetX = null,
+    double? OffsetY = null,
+    double? Zoom = null,
+    int? RotateDeg = null,
+    bool? FlipH = null,
+    bool? FlipV = null,
+    double? Speed = null,
+    int? AudioTrack = null
 );
 
-record ProcessResult(bool Success, string Output, string Error);
 
 public static class HealthEndpoints
 {
     public static string GetAppVersion() =>
-        typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.5.3";
+        typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.6.0";
 
     public static IResult CreateReadyResult(IReadOnlyList<string> failures)
     {
